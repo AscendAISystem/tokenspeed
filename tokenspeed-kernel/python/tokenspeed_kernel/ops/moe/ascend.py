@@ -144,14 +144,37 @@ if current_platform().is_npu:
         return weight.transpose(1, 2).contiguous()
 
     def _ascend_composed_bias_per_token(
-        bias: torch.Tensor | None, expert_counts: torch.Tensor
+        bias: torch.Tensor | None,
+        expert_counts: torch.Tensor,
+        total_rows: int,
     ) -> torch.Tensor | None:
-        """Expand a per-expert bias to one row per routed token."""
+        """Expand a per-expert bias to one row per routed token.
+
+        ``torch.repeat_interleave`` reads the repeat counts back to the host,
+        which performs a stream synchronize. That is illegal inside an ACL
+        Graph capture (the capture stream cannot be synchronized), so this
+        expands the bias with device-only ops instead: the expert end offsets
+        are a cumulative sum of the counts, and row ``r`` belongs to the first
+        expert whose end offset is greater than ``r``. ``total_rows`` is the
+        static number of routed rows (``tokens * top_k``); passing it avoids a
+        host read of the cumulative sum. Output matches ``repeat_interleave``
+        exactly, including zero-count experts, and is capture-safe.
+        """
         if bias is None:
             return None
         if bias.shape[0] != expert_counts.shape[0]:
             raise ValueError("Expert bias count must match the routing group count")
-        return torch.repeat_interleave(bias, expert_counts, dim=0)
+        if total_rows < 0:
+            raise ValueError("Expanded bias row count must be non-negative")
+        ends = torch.cumsum(expert_counts.to(torch.int64), dim=0)
+        rows = torch.arange(total_rows, dtype=torch.int64, device=bias.device)
+        # ``side="right"`` is ignored by the NPU searchsorted; ``right=True``
+        # is honoured, and clamps padding rows to the last expert so a batch
+        # whose static rows exceed the live routes stays in range.
+        expert_rows = torch.searchsorted(ends, rows, right=True).clamp(
+            max=bias.shape[0] - 1
+        )
+        return bias.index_select(0, expert_rows)
 
     def _ascend_composed_finalize_row_map(
         mapping: torch.Tensor, num_rows: int, top_k: int
@@ -300,7 +323,7 @@ if current_platform().is_npu:
             group_list_type=1,
         )[0]
         w13_bias = _ascend_composed_bias_per_token(
-            getattr(w, "w13_weight_bias", None), expert_counts
+            getattr(w, "w13_weight_bias", None), expert_counts, int(hidden.shape[0])
         )
         if w13_bias is not None:
             hidden = hidden + w13_bias
@@ -322,7 +345,7 @@ if current_platform().is_npu:
             group_list_type=1,
         )[0]
         w2_bias = _ascend_composed_bias_per_token(
-            getattr(w, "w2_weight_bias", None), expert_counts
+            getattr(w, "w2_weight_bias", None), expert_counts, int(out.shape[0])
         )
         if w2_bias is not None:
             out = out + w2_bias
@@ -352,7 +375,9 @@ if current_platform().is_npu:
             "topk_weights_dtype": frozenset({torch.float32}),
         },
         priority=Priority.SPECIALIZED,
-        features={"ascend"},
+        # The composed chain builds the per-expert bias expansion with device
+        # ops only, so it can be captured/replayed as an ACL Graph.
+        features={"ascend", "npu_graph"},
         weight_preprocessor=ascend_composed_process_moe_weights,
     )
     def composed_moe_apply(**kwargs):
