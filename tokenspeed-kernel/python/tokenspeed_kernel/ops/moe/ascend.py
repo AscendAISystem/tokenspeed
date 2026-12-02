@@ -269,14 +269,17 @@ if current_platform().is_npu:
 
         local_experts = int(w.num_local_experts)
         hidden_size = int(w.hidden_size)
-        intermediate_size = int(w.intermediate_size)
+        # Expert banks are sharded along the intermediate dim when MoE TP > 1,
+        # so the expected layout uses the local shard width, not the global
+        # ``w.intermediate_size`` (equal only at TP1).
+        local_intermediate = int(w.w2_weight.shape[1])
         if tuple(w.w13_weight.shape) != (
             local_experts,
             hidden_size,
-            2 * intermediate_size,
+            2 * local_intermediate,
         ) or tuple(w.w2_weight.shape) != (
             local_experts,
-            intermediate_size,
+            local_intermediate,
             hidden_size,
         ):
             raise ValueError("Ascend composed MoE weights have an incompatible layout")
