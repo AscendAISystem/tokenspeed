@@ -248,9 +248,11 @@ if current_platform().is_npu:
     _NPU_OPTIONS = {
         "logit_cap": frozenset({False}),
         "return_lse": frozenset({False}),
-        "sinks": frozenset({False}),
+        # FIA v2 learnable_sink carries per-head attention sinks.
+        "sinks": frozenset({False, True}),
         "skip_softmax": frozenset({False}),
-        "sliding_window": frozenset({False}),
+        # Sliding windows run as a cache-side decode crop or a causal band.
+        "sliding_window": frozenset({False, True}),
     }
 
     @register_kernel(
