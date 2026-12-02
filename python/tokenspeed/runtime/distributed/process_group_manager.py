@@ -36,6 +36,13 @@ logger = get_colorful_logger(__name__)
 SINGLE_RANK_NCCL_BUFFSIZE = 1 << 16
 
 
+def default_device_backend() -> str:
+    """This accelerator's collective backend: HCCL on Ascend, NCCL elsewhere."""
+    from tokenspeed_kernel.platform import current_platform
+
+    return "hccl" if current_platform().is_npu else "nccl"
+
+
 def default_single_rank_nccl_buffsize(environ: MutableMapping[str, str]) -> int | None:
     """Default ``NCCL_BUFFSIZE`` for a one-rank world, unless already set.
 
@@ -79,7 +86,7 @@ class ProcessGroupManager:
             tuple[str, str | None], dict[Group, dist.ProcessGroup]
         ] = {}
         self._pg_timeout: timedelta | None = None
-        self._device_backend = "nccl"
+        self._device_backend = default_device_backend()
         # Set by init_emulated_rank_zero: one group per backend holding only
         # this process, standing in for every logical group.
         self._emulated_rank_groups: dict[str, dist.ProcessGroup] | None = None

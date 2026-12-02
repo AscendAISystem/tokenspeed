@@ -25,6 +25,25 @@ from dataclasses import dataclass
 # Activations applied to the up projection alone; their w13 has no gate half.
 NON_GATED_ACTIVATIONS = frozenset({"relu2"})
 
+# The all-to-all backend DeepEP owns an NVSHMEM transport, so it has no
+# Ascend implementation. On NPU the exchange runs through the device
+# CommBackend (HCCL) like the backend-neutral path, so a layer asking for
+# DeepEP declares "none" there instead of naming a transport it cannot run.
+_DEEPEP_BACKEND = "deepep"
+_NPU_DEEPEP_REPLACEMENT = "none"
+
+
+def resolve_a2a_backend(a2a_backend: str) -> str:
+    """Map the requested all-to-all backend onto the platform's transport."""
+    if a2a_backend != _DEEPEP_BACKEND:
+        return a2a_backend
+    from tokenspeed_kernel.platform import current_platform
+
+    if current_platform().is_npu:
+        return _NPU_DEEPEP_REPLACEMENT
+    return a2a_backend
+
+
 
 @dataclass(frozen=True)
 class MoELayerSpec:
@@ -40,6 +59,9 @@ class MoELayerSpec:
     ep_size: int
     prefix: str = ""
     a2a_backend: str = "none"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "a2a_backend", resolve_a2a_backend(self.a2a_backend))
 
     @property
     def gated(self) -> bool:
