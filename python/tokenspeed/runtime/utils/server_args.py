@@ -4982,14 +4982,24 @@ class ServerArgs:
             "UE8M0 weight requantization and packed activation scales. "
             "Other quantization formats and routed experts are unchanged.",
         )
+        # Kernel backend. Names are validated against the backend registry
+        # after plugin discovery, so plugins can add their own.
+        if current_platform().is_npu:
+            # Ascend has no kernel for the GPU-only MoE solutions, so the value
+            # domain is trimmed to the names its routed-expert kernels register.
+            moe_backend_names = "auto, torch_npu, or a registered plugin solution"
+        else:
+            moe_backend_names = (
+                "auto, triton, gluon, flashinfer_trtllm, flashinfer_cutlass, "
+                "flashinfer_cutedsl, flashinfer_cake, deep_gemm, mega_moe, "
+                "gluon_petit, or a registered plugin solution"
+            )
         parser.add_argument(
             "--moe-backend",
             type=str,
             default=ServerArgs.moe_backend,
-            help="MoE runner backend: auto, triton, gluon, flashinfer_trtllm, "
-            "flashinfer_cutlass, flashinfer_cutedsl, flashinfer_cake, deep_gemm, "
-            "mega_moe, gluon_petit, or a registered plugin solution. Under "
-            "--numerics rl-bitwise the selected kernel must declare batch invariance.",
+            help=f"MoE runner backend: {moe_backend_names}. Under --numerics "
+            "rl-bitwise the selected kernel must declare batch invariance.",
         )
         parser.add_argument(
             "--moe-cutlass-fused-finalize",
