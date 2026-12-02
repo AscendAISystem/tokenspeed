@@ -353,6 +353,25 @@ if current_platform().is_npu:
         if w2_bias is not None:
             out = out + w2_bias
         src_to_dst = _ascend_composed_finalize_row_map(row_indices, num_rows, top_k)
+        if ep_size > 1:
+            # Under expert parallelism this rank computes only its contiguous
+            # expert shard: a route to a remote expert comes back from
+            # init_routing with ``-1``. ``npu_moe_finalize_routing`` reads -1
+            # as a real row index and scatters uninitialized tail rows, so a
+            # token routed only to remote experts would poison the partial.
+            # Active routes are packed into the leading rows (0..active-1);
+            # zero the unused tail rows and point every -1 slot at the first
+            # zeroed tail row. The post-MoE all-reduce over the EP group then
+            # sums each rank's true local routes only.
+            total_rows = int(out.shape[0])
+            active_rows = (row_indices >= 0).sum()
+            keep = (torch.arange(total_rows, device=out.device) < active_rows).unsqueeze(1)
+            out = torch.where(keep, out, torch.zeros_like(out))
+            src_to_dst = torch.where(
+                src_to_dst < 0,
+                active_rows.to(src_to_dst.dtype).expand_as(src_to_dst),
+                src_to_dst,
+            )
         return torch_npu.npu_moe_finalize_routing(
             out, None, None, None, topk_weights, src_to_dst, ids, 0
         )
