@@ -38,7 +38,7 @@ from tokenspeed_kernel.ops.layernorm.fused_norm import (
     weightless_rmsnorm_gated_sigmoid,
 )
 from tokenspeed_kernel.ops.layernorm.triton import (
-    add_rmsnorm,
+    add_rmsnorm as _triton_add_rmsnorm,
 )
 from tokenspeed_kernel.ops.layernorm.triton import (
     gated_residual_combine_norm as _gated_residual_combine_norm,
@@ -69,6 +69,99 @@ else:
     )
     from tokenspeed_kernel.ops.layernorm.flashinfer import rmsnorm as _rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
+
+
+def _npu_add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    x2: torch.Tensor | None,
+    out: torch.Tensor,
+    out_fp8: torch.Tensor | None,
+    fp8_scale: torch.Tensor | None,
+    out_fp4: tuple[torch.Tensor, torch.Tensor] | None,
+    fp4_scale: torch.Tensor | None,
+    gemma: bool,
+) -> None:
+    """Ascend ``add_rmsnorm`` built from ``torch_npu.npu_add_rms_norm``.
+
+    The Ascend primitive sums ``x (+ x2)`` with the residual and normalizes in
+    one launch; the updated residual is written back in place. The optional
+    FP8 copy is quantized with plain Torch. The NVIDIA-only NVFP4 copy has no
+    Ascend equivalent and is rejected explicitly rather than silently skipped.
+    """
+    import torch_npu
+
+    if (out_fp8 is None) != (fp8_scale is None):
+        raise ValueError("out_fp8 and fp8_scale are given together")
+    if (out_fp4 is None) != (fp4_scale is None):
+        raise ValueError("out_fp4 and fp4_scale are given together")
+    if out_fp4 is not None:
+        raise NotImplementedError("add_rmsnorm NVFP4 copy is NVIDIA-only")
+    if x.shape[0] == 0:
+        return
+
+    addend = x if x2 is None else x + x2
+    if gemma:
+        weight = weight + 1.0
+    compute_dtype = torch.promote_types(addend.dtype, weight.dtype)
+    result, _, residual_out = torch_npu.npu_add_rms_norm(
+        addend.to(compute_dtype),
+        residual.to(compute_dtype),
+        weight.to(compute_dtype),
+        epsilon=eps,
+    )
+    residual.copy_(residual_out.to(residual.dtype))
+    out.copy_(result.to(out.dtype))
+    if out_fp8 is not None:
+        inv_scale = 1.0 / fp8_scale.to(torch.float32)
+        out_fp8.copy_((out.to(torch.float32) * inv_scale).to(out_fp8.dtype))
+
+
+def add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    x2: torch.Tensor | None,
+    out: torch.Tensor,
+    out_fp8: torch.Tensor | None,
+    fp8_scale: torch.Tensor | None,
+    out_fp4: tuple[torch.Tensor, torch.Tensor] | None,
+    fp4_scale: torch.Tensor | None,
+    gemma: bool,
+) -> None:
+    """``residual += x (+ x2)``, then RMSNorm, one platform-independent contract."""
+    if _platform.is_npu:
+        return _npu_add_rmsnorm(
+            x,
+            residual,
+            weight,
+            eps,
+            x2=x2,
+            out=out,
+            out_fp8=out_fp8,
+            fp8_scale=fp8_scale,
+            out_fp4=out_fp4,
+            fp4_scale=fp4_scale,
+            gemma=gemma,
+        )
+    return _triton_add_rmsnorm(
+        x,
+        residual,
+        weight,
+        eps,
+        x2=x2,
+        out=out,
+        out_fp8=out_fp8,
+        fp8_scale=fp8_scale,
+        out_fp4=out_fp4,
+        fp4_scale=fp4_scale,
+        gemma=gemma,
+    )
 
 
 def rmsnorm(

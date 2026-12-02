@@ -89,6 +89,12 @@ elif _platform.is_nvidia:
     from tokenspeed_kernel.ops.layernorm.flashinfer import layernorm
 
     _allreduce_residual_rmsnorm = trtllm_allreduce_residual_rmsnorm
+elif _platform.is_npu:
+    # No fused all-reduce + residual + RMSNorm backend on Ascend. The torch
+    # fallback all-reduces over HCCL and then runs npu_add_rms_norm through the
+    # platform RMSNorm leaf, trading the fused launch for portability
+    # (performance degradation, not a numerics change).
+    _allreduce_residual_rmsnorm = _torch_allreduce_residual_rmsnorm
 else:
     _allreduce_residual_rmsnorm = _torch_allreduce_residual_rmsnorm
 
