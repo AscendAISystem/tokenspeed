@@ -52,6 +52,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import (
     ProfilingState,
     profile_config_from_env,
@@ -195,12 +196,30 @@ def _merge_host_spans(
             shutil.copyfileobj(source, sink)
 
 
-def _all_thread_profile_config():
+def _profiler_module():
+    """The torch profiler module for this platform (torch_npu on Ascend)."""
+    if current_platform().is_npu:
+        import torch_npu.profiler
+
+        return torch_npu.profiler
+    return torch.profiler
+
+
+def _device_memory_module():
+    """The accelerator's memory snapshot module (torch.npu or torch.cuda)."""
+    return torch.get_device_module()
+
+
+def _profile_experimental_config():
     # The process-global flag also covers workers created before profiling.
     if not isinstance(
         getattr(torch.autograd.profiler, "_is_profiler_enabled", None), bool
     ):
         raise RuntimeError("missing process-global profiler state")
+    if current_platform().is_npu:
+        # torch_npu's config has no all-thread switch; its profile records the
+        # calling thread and the child-thread hooks the NPU stack provides.
+        return _profiler_module()._ExperimentalConfig()
     try:
         return torch.profiler._ExperimentalConfig(profile_all_threads=True)
     except (AttributeError, TypeError) as exc:
@@ -354,9 +373,16 @@ class Profiler:
                     "the server with --expert-distribution-recorder-mode stat.",
                 )
 
+        if "CUDA_PROFILER" in activities and current_platform().is_npu:
+            return ProfileReqOutput(
+                success=False,
+                message="CUDA_PROFILER drives the CUDA runtime's programmatic "
+                "profiling; on NPU, profile with the GPU activity instead.",
+            )
+
         if {"CPU", "GPU"} & set(activities):
             try:
-                _all_thread_profile_config()
+                _profile_experimental_config()
             except RuntimeError as exc:
                 return ProfileReqOutput(
                     success=False,
@@ -401,9 +427,14 @@ class Profiler:
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
 
+        profiler_module = _profiler_module()
         activity_map = {
-            "CPU": torch.profiler.ProfilerActivity.CPU,
-            "GPU": torch.profiler.ProfilerActivity.CUDA,
+            "CPU": profiler_module.ProfilerActivity.CPU,
+            "GPU": (
+                profiler_module.ProfilerActivity.NPU
+                if current_platform().is_npu
+                else profiler_module.ProfilerActivity.CUDA
+            ),
         }
         torchprof_activities = [
             activity_map[a] for a in activities if a in activity_map
@@ -411,13 +442,13 @@ class Profiler:
 
         if torchprof_activities:
             try:
-                experimental_config = _all_thread_profile_config()
+                experimental_config = _profile_experimental_config()
             except RuntimeError as exc:
                 return ProfileReqOutput(
                     success=False,
                     message=f"This PyTorch runtime cannot provide all-thread phase profiling: {exc}",
                 )
-            self.torch_profiler = torch.profiler.profile(
+            self.torch_profiler = profiler_module.profile(
                 activities=torchprof_activities,
                 with_stack=with_stack if with_stack is not None else True,
                 record_shapes=record_shapes if record_shapes is not None else False,
@@ -428,7 +459,7 @@ class Profiler:
                 self._host_spans.start()
 
         if "MEM" in activities:
-            torch.cuda.memory._record_memory_history(max_entries=100000)
+            _device_memory_module().memory._record_memory_history(max_entries=100000)
 
         if "CUDA_PROFILER" in activities:
             torch.cuda.cudart().cudaProfilerStart()
@@ -454,7 +485,7 @@ class Profiler:
                     if self._host_spans is not None:
                         self._host_spans.stop()
                 if "MEM" in activities:
-                    torch.cuda.memory._record_memory_history(enabled=None)
+                    _device_memory_module().memory._record_memory_history(enabled=None)
                 return ProfileReqOutput(
                     success=False,
                     message=f"Failed to start Proton profiling: {exc}",
@@ -519,7 +550,15 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
             )
-            if self._host_spans is None:
+            if current_platform().is_npu:
+                # torch_npu's exporter takes a plain .json path and parses the
+                # CANN trace itself; the Kineto header merge does not apply.
+                npu_trace_path = trace_path.removesuffix(".gz")
+                try:
+                    self.torch_profiler.export_chrome_trace(npu_trace_path)
+                except Exception:
+                    logger.exception("Could not export the NPU profiler trace")
+            elif self._host_spans is None:
                 self.torch_profiler.export_chrome_trace(trace_path)
             else:
                 spans, threads = self._host_spans.stop()
@@ -533,8 +572,8 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
             )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            _device_memory_module().memory._dump_snapshot(memory_profile_path)
+            _device_memory_module().memory._record_memory_history(enabled=None)
 
         if "CUDA_PROFILER" in self.profiler_activities:
             torch.cuda.cudart().cudaProfilerStop()
