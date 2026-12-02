@@ -100,6 +100,15 @@ _BACKEND_REGISTRY.update(
 
 platform = current_platform()
 if platform.is_npu:
+    # GPU-only solution names have no Ascend kernel: leaving them accepted
+    # only defers the failure to kernel selection. 'mha' (None) stays and
+    # keeps free selection, which reaches the torch_npu solution.
+    for gpu_only in ("fa3", "fa4", "triton", "flashinfer"):
+        MHA_KERNEL_SOLUTIONS.pop(gpu_only, None)
+        _BACKEND_REGISTRY.pop(gpu_only, None)
+    # Ascend serves MLA through 'dsa'/'tokenspeed_mla' registered below.
+    for gpu_mla in ("mla", "gluon"):
+        _BACKEND_REGISTRY.pop(gpu_mla, None)
     _BACKEND_REGISTRY["dsa"] = (
         {AttentionArch.DSA},
         ImportRef(

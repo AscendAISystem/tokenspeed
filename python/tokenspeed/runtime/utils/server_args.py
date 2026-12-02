@@ -5073,10 +5073,15 @@ class ServerArgs:
 
         # Kernel backend. Names are validated against the backend registry
         # after plugin discovery, so plugins can add their own.
-        attention_backend_names = (
-            "mha, mla, fa3, fa4, triton, gluon, flashinfer, trtllm, trtllm_mla, "
-            "flashmla, tokenspeed_mla, hybrid_linear_attn"
-        )
+        if current_platform().is_npu:
+            # Ascend has no kernel for the GPU-only MHA/MLA solutions, so the
+            # value domain is trimmed to the names its backends register.
+            attention_backend_names = "mha, dsa, tokenspeed_mla, hybrid_linear_attn"
+        else:
+            attention_backend_names = (
+                "mha, mla, fa3, fa4, triton, gluon, flashinfer, trtllm, trtllm_mla, "
+                "flashmla, tokenspeed_mla, hybrid_linear_attn"
+            )
         parser.add_argument(
             "--attention-backend",
             type=str,
