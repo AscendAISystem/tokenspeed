@@ -2602,6 +2602,36 @@ def store_kv_cache(
     )
 
 
+# On Ascend the scatter above compiles through triton-ascend unchanged. Register
+# it under the kv_cache family so registry-based selection resolves the NPU
+# implementation instead of falling back to the torch reference. Callers that
+# import `store_kv_cache` directly keep using the same function.
+if current_platform().is_npu:
+    from tokenspeed_kernel.platform import CapabilityRequirement
+    from tokenspeed_kernel.registry import Priority, register_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    register_kernel(
+        "kvcache",
+        "store",
+        name="triton_npu_store_kv_cache",
+        solution="triton_npu",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=frozenset(
+            format_signature(
+                k_src=dense_tensor_format(dtype),
+                v_src=dense_tensor_format(dtype),
+                k_dst=dense_tensor_format(dtype),
+                v_dst=dense_tensor_format(dtype),
+                loc=dense_tensor_format(loc_dtype),
+            )
+            for dtype in (torch.float16, torch.bfloat16, torch.float32)
+            for loc_dtype in (torch.int32, torch.int64)
+        ),
+        priority=Priority.PORTABLE,
+    )(store_kv_cache)
+
+
 # -----------------------------------------------------------------------------
 # FP8 KV Cache Write
 # -----------------------------------------------------------------------------
