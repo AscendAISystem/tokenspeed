@@ -29,7 +29,9 @@ from math import prod
 from types import MappingProxyType
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel.compile_monitor import is_serving
+from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
 from tokenspeed_kernel.ops.gemm._cute_dsl.nvfp4_gemm_swiglu_layout import (
     interleave_linear_and_gate,
     swizzle_blockscale_2d,
@@ -52,12 +54,13 @@ from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.ops.quantization.triton import _quantize_fp8_group32_swizzled
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
     Platform,
     current_platform,
     pdl_enabled,
 )
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
-from tokenspeed_kernel.registry import KernelRegistry, Priority
+from tokenspeed_kernel.registry import KernelRegistry, Priority, register_kernel
 from tokenspeed_kernel.selection import (
     KernelPlan,
     NoKernelFoundError,
@@ -4688,6 +4691,135 @@ from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
 
 
 # isort: on
+
+# ===-----------------------------------------------------------------------===#
+# MXFP4 linear: Ascend NPU W4A16 fallback (dequant to BF16 + NPU matmul)
+# ===-----------------------------------------------------------------------===#
+#
+# Ascend 910B3 has no native MXFP4 GEMM (G02). Both kernels below keep the
+# checkpoint weight packed at rest and expand it to BF16 once per call, then
+# run the projection through the NPU matmul. E2M1 values times their E8M0
+# block scale are exact in BF16, so the expansion adds no rounding on top of
+# the checkpoint's own precision.
+
+
+def _npu_mxfp4_dequantize_to_bf16(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Expand packed MXFP4 ``[N, K/2]`` + UE8M0 ``[N, K/32]`` to BF16 ``[N, K]``."""
+    return dequantize_mxfp4(weight, weight_scale).to(torch.bfloat16)
+
+
+def _npu_clipped_swiglu(
+    gate_up: torch.Tensor,
+    *,
+    interleaved: bool,
+    alpha: float,
+    limit: float | None,
+    beta: float,
+) -> torch.Tensor:
+    """GPT-OSS SwiGLU: ``g * sigmoid(alpha * g) * (u + beta)`` with clamping.
+
+    ``interleaved`` reads rows as ``[g0, u0, g1, u1, ...]`` (HF GPT-OSS
+    ``w13_input_layout="interleaved"``); otherwise the last dimension splits
+    into ``[gate | up]`` halves. With ``limit`` set, ``gate`` clamps from above
+    only and ``up`` on both sides, as the GPT-OSS checkpoint recipes do.
+    """
+    if interleaved:
+        gate, up = gate_up[..., 0::2], gate_up[..., 1::2]
+    else:
+        gate, up = gate_up.chunk(2, dim=-1)
+    gate = gate.float()
+    up = up.float()
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(-limit, limit)
+    return (gate * torch.sigmoid(alpha * gate) * (up + beta)).to(gate_up.dtype)
+
+
+def _npu_mxfp4_linear_projection(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Dequantize the weight and project ``x`` through the NPU matmul."""
+    dequantized = _npu_mxfp4_dequantize_to_bf16(weight, weight_scale)
+    return F.linear(x, dequantized)
+
+
+@register_kernel(
+    "gemm",
+    "mxfp4_linear",
+    name="torch_npu_mxfp4_linear",
+    solution="torch_npu",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=frozenset({MXFP4_LINEAR_SIGNATURE}),
+    traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    priority=Priority.PORTABLE,
+)
+def torch_npu_mxfp4_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """``mxfp4(x) @ W.T`` by BF16 dequantization + NPU matmul (W4A16 fallback)."""
+    n, k = weight.shape[0], weight.shape[1] * 2
+    if x.ndim != 2 or x.shape[1] != k or x.dtype != torch.bfloat16:
+        raise ValueError(
+            f"torch_npu_mxfp4_linear expects BF16 [M, {k}] activations, "
+            f"got {x.dtype} {tuple(x.shape)}"
+        )
+    if x.shape[0] == 0:
+        result = x.new_empty((0, n), dtype=torch.bfloat16)
+    else:
+        result = _npu_mxfp4_linear_projection(x, weight, weight_scale)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
+@register_kernel(
+    "gemm",
+    "mxfp4_swiglu_linear",
+    name="torch_npu_mxfp4_swiglu_linear",
+    solution="torch_npu",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=frozenset({MXFP4_LINEAR_SIGNATURE}),
+    traits={"weight_layout": frozenset({MXFP4_LINEAR_LINEAR_LAYOUT})},
+    priority=Priority.PORTABLE,
+)
+def torch_npu_mxfp4_swiglu_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    """``silu(alpha * gate) * (up + beta)`` of an MXFP4 gate/up projection.
+
+    Dequantizes the packed weight and runs the NPU matmul, then applies the
+    GPT-OSS clipped SwiGLU on the interleaved ``[gate, up]`` rows.
+    """
+    n, k = weight.shape[0], weight.shape[1] * 2
+    if x.ndim != 2 or x.shape[1] != k or x.dtype != torch.bfloat16:
+        raise ValueError(
+            f"torch_npu_mxfp4_swiglu_linear expects BF16 [M, {k}] activations, "
+            f"got {x.dtype} {tuple(x.shape)}"
+        )
+    if x.shape[0] == 0:
+        result = x.new_empty((0, n // 2), dtype=torch.bfloat16)
+    else:
+        gate_up = _npu_mxfp4_linear_projection(x, weight, weight_scale)
+        result = _npu_clipped_swiglu(
+            gate_up, interleaved=True, alpha=1.702, limit=7.0, beta=1.0
+        )
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
 def fp32_router_gemv(
     x: torch.Tensor,
     weight: torch.Tensor,
