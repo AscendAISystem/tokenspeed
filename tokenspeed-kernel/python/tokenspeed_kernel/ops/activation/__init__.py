@@ -27,6 +27,9 @@ from tokenspeed_kernel.ops.activation.triton import (
     add3,
     relu2,
 )
+from tokenspeed_kernel.ops.activation.triton import (
+    fused_gate_sigmoid_mul_add as triton_fused_gate_sigmoid_mul_add,
+)
 from tokenspeed_kernel.ops.activation.triton import silu_and_mul as triton_silu_and_mul
 from tokenspeed_kernel.ops.activation.triton import situ_and_mul as triton_situ_and_mul
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -85,8 +88,33 @@ def situ_and_mul(
     )
 
 
+def fused_gate_sigmoid_mul_add(
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+    final_hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """Fused ``final_hidden_states += sigmoid(hidden_states @ gate_weight) * shared_output``.
+
+    Platform dispatch (R-13 selection point):
+    - NPU: torch composition with FP32 accumulate and one rounding to the
+      output dtype (``torch_npu`` API 组合兜底, numerically equivalent to the
+      registered ``torch_fused_gate_sigmoid_mul_add`` reference; a fused
+      sigmoid-mul L4 op has the same arithmetic).
+    - Other platforms: the portable Triton kernel.
+    """
+    if current_platform().is_npu:
+        gate = (hidden_states.float() @ gate_weight.float().unsqueeze(1)).sigmoid()
+        out = final_hidden_states.float() + gate * shared_output.float()
+        return out.to(final_hidden_states.dtype)
+    return triton_fused_gate_sigmoid_mul_add(
+        hidden_states, gate_weight, shared_output, final_hidden_states
+    )
+
+
 __all__ = [
     "add3",
+    "fused_gate_sigmoid_mul_add",
     "relu2",
     "silu_and_mul",
     "situ_and_mul",

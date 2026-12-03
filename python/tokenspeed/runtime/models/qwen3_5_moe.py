@@ -26,11 +26,8 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
-from tokenspeed_kernel.ops.activation.triton import (
-    fused_gate_sigmoid_mul_add,
-    moe_finalize_gate_add,
-)
-from tokenspeed_kernel.ops.moe import try_router_gemm_nvfp4
+from tokenspeed_kernel.ops.activation import fused_gate_sigmoid_mul_add
+from tokenspeed_kernel.ops.moe import moe_finalize_gate_add, try_router_gemm_nvfp4
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen3_5_text_base_config import Qwen3_5BaseTextConfig

@@ -57,6 +57,7 @@ __all__ = [
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
     "moe_apply",
+    "moe_finalize_gate_add",
     "moe_plan",
     "moe_prepare_input_buffers",
     "moe_process_weights",
@@ -1154,6 +1155,9 @@ from tokenspeed_kernel.ops.moe.sorted_prefill import (  # noqa: E402
     prepare_moe_sorted_down_weight,
     warmup_moe_sorted_prefill,
 )
+from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+    moe_finalize_gate_add as _triton_moe_finalize_gate_add,
+)
 
 
 def moe_sigmoid_bias_topk_routing(
@@ -1188,6 +1192,60 @@ def moe_sigmoid_bias_topk_routing(
         num_local_experts=num_local_experts,
         routing=routing,
         enable_pdl=enable_pdl,
+    )
+
+
+def moe_finalize_gate_add(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    expert_weights: torch.Tensor,
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+) -> torch.Tensor:
+    """MoE finalize fused with ``fused_gate_sigmoid_mul_add`` (R-14 selection point).
+
+    ``out[t] = bf16(bf16(sum_k w[t, k] * gemm2_out[perm[t, k]]) +
+    sigmoid(hidden_states[t] . gate_weight) * shared_output[t])``, bitwise equal
+    to the TRT-LLM finalize followed by ``fused_gate_sigmoid_mul_add``.
+
+    Platform dispatch:
+    - NPU: torch composition replicating ``torch_npu.npu_moe_finalize_routing``'s
+      arithmetic (FP32 slot-order sum of BF16 route rows times weights, one BF16
+      rounding) plus ``torch.add`` of the gated shared output. The Ascend apply
+      kernel already finalizes through ``npu_moe_finalize_routing`` internally
+      (``supports_deferred_finalize=False``); this entry keeps the model-level
+      fused-finalize API available on NPU.
+    - Other platforms: the portable Triton kernel.
+    """
+    if current_platform().is_npu:
+        num_tokens, top_k = expert_weights.shape
+        if expanded_idx_to_permuted_idx is None:
+            rows = torch.arange(
+                num_tokens * top_k, device=gemm2_out.device
+            ).view(num_tokens, top_k)
+        else:
+            rows = expanded_idx_to_permuted_idx.reshape(num_tokens, top_k)
+        valid = rows >= 0
+        safe_rows = rows.clamp_min(0)
+        routes = gemm2_out[safe_rows.long()]  # [tokens, top_k, hidden]
+        routed = (
+            (expert_weights.unsqueeze(-1) * routes.float())
+            .masked_fill(~valid.unsqueeze(-1), 0.0)
+            .sum(1)
+        )
+        routed = routed.to(torch.bfloat16)
+        gate = torch.sigmoid(
+            hidden_states.float() @ gate_weight.float().unsqueeze(1)
+        )
+        return (routed.float() + gate * shared_output.float()).to(torch.bfloat16)
+    return _triton_moe_finalize_gate_add(
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        hidden_states,
+        gate_weight,
+        shared_output,
     )
 
 
