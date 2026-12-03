@@ -106,9 +106,10 @@ if platform.is_npu:
     for gpu_only in ("fa3", "fa4", "triton", "flashinfer"):
         MHA_KERNEL_SOLUTIONS.pop(gpu_only, None)
         _BACKEND_REGISTRY.pop(gpu_only, None)
-    # Ascend serves MLA through 'dsa'/'tokenspeed_mla' registered below.
-    for gpu_mla in ("mla", "gluon"):
-        _BACKEND_REGISTRY.pop(gpu_mla, None)
+    # 'mla' (MLAAttnBackend) reaches a torch_npu kernel on Ascend, so keep it
+    # accepted; only 'gluon' has no Ascend kernel and must be rejected here
+    # rather than deferring the failure to kernel selection.
+    _BACKEND_REGISTRY.pop("gluon", None)
     _BACKEND_REGISTRY["dsa"] = (
         {AttentionArch.DSA},
         ImportRef(

@@ -5084,9 +5084,12 @@ class ServerArgs:
         # Kernel backend. Names are validated against the backend registry
         # after plugin discovery, so plugins can add their own.
         if current_platform().is_npu:
-            # Ascend has no kernel for the GPU-only MHA/MLA solutions, so the
-            # value domain is trimmed to the names its backends register.
-            attention_backend_names = "mha, dsa, tokenspeed_mla, hybrid_linear_attn"
+            # Ascend has no kernel for the GPU-only solutions, so the value
+            # domain is trimmed to the names its backends register. 'mla' stays
+            # because its backend reaches a torch_npu kernel on Ascend.
+            attention_backend_names = (
+                "mha, mla, dsa, tokenspeed_mla, hybrid_linear_attn"
+            )
         else:
             attention_backend_names = (
                 "mha, mla, fa3, fa4, triton, gluon, flashinfer, trtllm, trtllm_mla, "
