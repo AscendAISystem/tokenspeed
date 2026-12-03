@@ -664,6 +664,70 @@ def qsa_block_topk_stream(
     )
 
 
+def _npu_qwen4_exp_qsa_block_topk(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    request_indices: torch.Tensor,
+    complete_blocks: torch.Tensor,
+    *,
+    page_size: int,
+    block_topk: int,
+    queries_per_request: int | None,
+    max_partial_bytes: int,
+    max_logits_bytes: int,
+    path: str,
+    enable_pdl: bool,
+    solution: str | None,
+    override: str | None,
+) -> torch.Tensor:
+    """Ascend torch.topk composition of :func:`qwen4_exp_qsa_block_topk`.
+
+    Replicates the documented ``qsa_block_scores`` contract with plain torch
+    ops: each row's score for a fully-compressed block is the summed ReLU of
+    its per-head dot products against that block's compressed key, and the
+    ``block_topk`` highest-scoring physical block ids of the row's complete
+    prefix are selected with ``torch.topk`` (padded with ``-1``). The
+    per-row loop keeps the score matrix bounded by the block count; it is a
+    performance-degraded fallback for Ascend, not a fused kernel.
+    """
+    del (
+        queries_per_request,
+        max_partial_bytes,
+        max_logits_bytes,
+        path,
+        enable_pdl,
+        solution,
+        override,
+    )
+    rows, _heads, head_dim = query.shape
+    pages = page_table.shape[1]
+    num_blocks = pages * page_size
+    out = torch.full((rows, block_topk), -1, dtype=torch.int32, device=query.device)
+    if rows == 0 or num_blocks == 0:
+        return out
+    # A page-table entry is a physical compressed-cache page; the request's
+    # blocks in page-major order are ``page_table[r, p] * page_size + o``.
+    offsets = torch.arange(page_size, device=query.device)
+    keys = key_cache[:num_blocks]  # [num_blocks, 1, head_dim]
+    for i in range(rows):
+        limit = int(complete_blocks[i])
+        if limit <= 0:
+            continue
+        request = int(request_indices[i])
+        block_ids = (
+            page_table[request].unsqueeze(-1) * page_size + offsets
+        ).reshape(-1)[:num_blocks]
+        valid = block_ids[:limit]
+        key_rows = keys[valid.to(torch.long)].reshape(-1, head_dim)
+        dots = torch.einsum("hd,bd->bh", query[i], key_rows)  # [limit, heads]
+        scores = dots.clamp_min(0.0).sum(dim=-1)  # [limit]
+        count = min(block_topk, limit)
+        selected = torch.topk(scores, count).indices
+        out[i, :count] = valid[selected].to(torch.int32)
+    return out
+
+
 def qwen4_exp_qsa_block_topk(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -746,6 +810,29 @@ def qwen4_exp_qsa_block_topk(
     if rows == 0 or num_blocks == 0:
         return torch.full(
             (rows, block_topk), -1, dtype=torch.int32, device=query.device
+        )
+    if current_platform().is_npu:
+        # R-05 NPU default: torch.topk composition, registered under the
+        # ``torch_npu`` solution name (the L4 ``npu_lightning_indexer`` /
+        # ``flash_block_score`` candidates need user sign-off; their
+        # scoring/tie-break semantics differ from the ``qsa_block_scores``
+        # contract below, so the default is the torch fallback, documented
+        # as performance-degraded).
+        return _npu_qwen4_exp_qsa_block_topk(
+            query,
+            key_cache,
+            page_table,
+            request_indices,
+            complete_blocks,
+            page_size=page_size,
+            block_topk=block_topk,
+            queries_per_request=queries_per_request,
+            max_partial_bytes=max_partial_bytes,
+            max_logits_bytes=max_logits_bytes,
+            path=path,
+            enable_pdl=enable_pdl,
+            solution=solution,
+            override=override,
         )
 
     supported_layout = can_use_cute_dsl_qwen4_exp_qsa_block_topk(
