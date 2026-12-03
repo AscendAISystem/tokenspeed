@@ -40,8 +40,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+# R-31 NPU: no monokernel solution is registered for Ascend; the whole-layer
+# decode monokernels are not migrated and decode is served by the regular
+# per-operator path (documented performance degrade).
+_IS_NPU = current_platform().is_npu
 
 __all__ = [
     "FusedDecodeLayer",
@@ -82,6 +88,10 @@ def _select(mode: str, max_rows: int, override: str | None):
 
 
 def _prepare(kind: str, max_rows: int, tensors, dense_tiled: bool, override):
+    if _IS_NPU:
+        # R-31: Ascend has no monokernel solution; the caller keeps its
+        # regular decode path (the monokernel decode is not migrated).
+        return None
     try:
         prepare = _select(f"{kind}_prepare", max_rows, override)
         decode = _select(f"{kind}_decode", max_rows, override)
@@ -334,6 +344,10 @@ def select_qwen4_exp_mtp_fuse_inputs_kernel(
 ) -> Any:
     """The kernel of :func:`qwen4_exp_mtp_fuse_inputs` for up to ``max_rows``
     rows, or None when no kernel serves them here."""
+    if _IS_NPU:
+        # R-31: the MTP fuse-inputs monokernel is not migrated to Ascend;
+        # the MTP draft input is computed by the regular ops.
+        return None
     signature = format_signature(hidden=dense_tensor_format(torch.bfloat16))
     try:
         return select_kernel(
