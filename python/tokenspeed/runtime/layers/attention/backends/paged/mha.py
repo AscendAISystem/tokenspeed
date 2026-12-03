@@ -140,13 +140,14 @@ class MHAAttnBackend(PagedAttentionBackend):
     """
 
     # FIA v1/v2 take per-request KV lengths as a host ``SymInt[]`` list, not a
-    # device tensor, so an ACL-graph replayed decode bakes whatever list was
-    # present at capture. The NPU decode path used a ``[1] * batch`` list while
-    # capturing, which made every replayed step attend only the first key and
-    # drift off the prompt. A graph cannot carry a dynamic per-step KV length
-    # through these ops, so the only correct NPU decode is eager.
+    # device tensor, so a replayed ACL-graph decode keeps whatever list was
+    # present at capture. The forward step patches that list before every
+    # replay through ``NPUGraph.update`` (v1: ``actual_seq_lengths_kv``, v2:
+    # ``actual_seq_kvlen``); the window branch keeps its constant cumulative
+    # list and reads the live lengths from the device buffer. Decode graph
+    # stays enabled on NPU.
     cuda_graph_support: CudaGraphSupport = CudaGraphSupport(
-        decode_graph=not current_platform().is_npu,
+        decode_graph=True,
     )
     # Every kernel call site forwards layer.sliding_window_size.
     supports_layer_sliding_window: bool = True
