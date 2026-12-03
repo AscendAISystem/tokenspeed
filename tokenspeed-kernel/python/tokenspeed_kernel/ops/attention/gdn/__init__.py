@@ -26,6 +26,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -285,6 +286,117 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     return True
 
 
+# ===-----------------------------------------------------------------------===#
+# Ascend (NPU) torch-composition fallback (R-06)
+# ===-----------------------------------------------------------------------===#
+#
+# The registered GDN prefill/decode kernels declare NVIDIA/AMD capability, and
+# the Ascend CGDR chunk op (`npu_chunk_gated_delta_rule`) is absent from the
+# deployed torch_npu 2.9.0 build, so kernel selection raises NoKernelFoundError
+# on NPU.  These fallbacks implement the same FLA gated-delta-rule scan in
+# torch composition (correctness first, performance-degraded), keeping the
+# public K-last state contract.  Entry points dispatch here by platform so the
+# CUDA/AMD registration path is untouched.
+
+
+def _gdn_repeat_heads(
+    q: torch.Tensor, k: torch.Tensor, num_v_heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Broadcast q/k query heads to the value-head count the scan expects."""
+    num_q_heads = q.shape[-2]
+    if num_v_heads % num_q_heads:
+        raise ValueError("num_v_heads must be divisible by num_q_heads")
+    groups = num_v_heads // num_q_heads
+    if groups > 1:
+        q = q.repeat_interleave(groups, dim=-2)
+        k = k.repeat_interleave(groups, dim=-2)
+    return q, k
+
+
+def _gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
+    """FLA-style L2 row norm (``x * rsqrt(sum(x^2) + eps)``), matching the
+    portable kernels and the HF reference exactly."""
+    inv_norm = torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + 1e-6)
+    return x * inv_norm
+
+
+def _torch_gdn_chunk_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    scale: float | None,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    qk_l2norm: bool,
+    output_final_state: bool,
+    output_h: bool,
+    state_checkpoints: GdnStateCheckpoints | None,
+) -> GdnChunkPrefillResult:
+    """Ascend fallback for :func:`gdn_chunk_prefill` (torch composition).
+
+    Reproduces the portable Triton chunk scan with the per-token delta rule
+    (``g`` is log space, so ``exp(g_t)`` is the decay):
+
+        h_t = exp(g_t) * h_{t-1} + k_t (x) (beta_t * (v_t - h_{t-1}^T k_t))
+        o_t = scale * h_t^T q_t
+
+    ``initial_state``/``final_state`` stay K-last ``[N, HV, V, K]`` as the
+    shared contract demands; the scan runs in FLA ``[N, HV, K, V]`` layout and
+    transposes back, exactly as the Triton wrapper does.
+    """
+    if output_h:
+        raise NotImplementedError(
+            "GDN prefill intermediate checkpoints (output_h) are not supported "
+            "by the Ascend torch fallback"
+        )
+    if state_checkpoints is not None:
+        raise NotImplementedError(
+            "GDN prefill state checkpoints are not supported by the Ascend "
+            "torch fallback"
+        )
+    batch, total, _, head_k = q.shape
+    num_v_heads, head_v = v.shape[-2], v.shape[-1]
+    num_seqs = cu_seqlens.numel() - 1
+    if scale is None:
+        scale = head_k**-0.5
+    if qk_l2norm:
+        q = _gdn_l2norm(q)
+        k = _gdn_l2norm(k)
+    q, k = _gdn_repeat_heads(q, k, num_v_heads)
+
+    qf = q.reshape(-1, num_v_heads, head_k).float()
+    kf = k.reshape(-1, num_v_heads, head_k).float()
+    vf = v.reshape(-1, num_v_heads, head_v).float()
+    gf = g.reshape(-1, num_v_heads).float()
+    betaf = beta.reshape(-1, num_v_heads).float()
+    # K-last state contract -> FLA [N, HV, K, V].
+    state = initial_state.transpose(-2, -1).float().contiguous()
+    out = torch.empty(total, num_v_heads, head_v, dtype=v.dtype, device=v.device)
+    for n in range(num_seqs):
+        begin, end = int(cu_seqlens[n]), int(cu_seqlens[n + 1])
+        hn = state[n]
+        for t in range(begin, end):
+            decay = torch.exp(gf[t])
+            hn = hn * decay[:, None, None]
+            kv_mem = torch.einsum("hk,hkv->hv", kf[t], hn)
+            delta = (vf[t] - kv_mem) * betaf[t][:, None]
+            hn = hn + torch.einsum("hk,hv->hkv", kf[t], delta)
+            out[t] = (torch.einsum("hk,hkv->hv", qf[t], hn) * scale).to(out.dtype)
+        state[n] = hn
+    final_state = (
+        state.transpose(-2, -1).to(initial_state.dtype)
+        if output_final_state
+        else None
+    )
+    return GdnChunkPrefillResult(
+        out=out.view(batch, total // batch, num_v_heads, head_v),
+        final_state=final_state,
+    )
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -338,6 +450,21 @@ def gdn_chunk_prefill(
     if output_h and state_checkpoints is not None:
         raise ValueError(
             "gdn_chunk_prefill: output_h and state_checkpoints are exclusive"
+        )
+    if current_platform().is_npu:
+        return _torch_gdn_chunk_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            qk_l2norm=qk_l2norm,
+            output_final_state=output_final_state,
+            output_h=output_h,
+            state_checkpoints=state_checkpoints,
         )
     traits = _chunk_prefill_traits(
         head_dim,
@@ -426,6 +553,59 @@ def _requires_padding_safe_decode(
     return state_dtype == torch.bfloat16 and not output_only and solution is None
 
 
+def _torch_gdn_decode_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: float | None,
+    output_state_indices: torch.Tensor | None,
+    use_qk_l2norm: bool,
+) -> torch.Tensor:
+    """Ascend fallback for :func:`gdn_decode_step` (torch composition).
+
+    Same log-space decay the FlashInfer/FLA kernels use:
+    ``g = -exp(A_log) * softplus(a + dt_bias)``, ``decay = exp(g)``,
+    ``beta = sigmoid(b)``; one in-place delta-rule pool update and output per
+    batch row.  Negative read indices (graph padding) leave that row's output
+    undefined, which callers already ignore.
+    """
+    batch, _, _, head_k = q.shape
+    num_v_heads, head_v = v.shape[-2], v.shape[-1]
+    if scale is None:
+        scale = head_k**-0.5
+    if use_qk_l2norm:
+        q = _gdn_l2norm(q)
+        k = _gdn_l2norm(k)
+    q, k = _gdn_repeat_heads(q, k, num_v_heads)
+    log_decay = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    decay = torch.exp(log_decay)
+    beta = torch.sigmoid(b.float())
+    out = torch.empty(batch, 1, num_v_heads, head_v, dtype=v.dtype, device=v.device)
+    for i in range(batch):
+        read = int(initial_state_indices[i])
+        if read < 0:
+            continue
+        state = initial_state[read].transpose(-2, -1).float()  # [HV, K, V]
+        state = state * decay[i, 0][:, None, None]
+        kv_mem = torch.einsum("hk,hkv->hv", k[i, 0].float(), state)
+        delta = (v[i, 0].float() - kv_mem) * beta[i, 0][:, None]
+        state = state + torch.einsum("hk,hv->hkv", k[i, 0].float(), delta)
+        out[i, 0] = (
+            torch.einsum("hk,hkv->hv", q[i, 0].float(), state) * scale
+        ).to(out.dtype)
+        write = read if output_state_indices is None else int(output_state_indices[i])
+        if write >= 0:
+            initial_state[write] = state.transpose(-2, -1).to(initial_state.dtype)
+    return out
+
+
 def gdn_decode_step(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -476,6 +656,21 @@ def gdn_decode_step(
         Decode output shaped ``[B, 1, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
+    if current_platform().is_npu:
+        return _torch_gdn_decode_step(
+            q=q,
+            k=k,
+            v=v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            output_state_indices=output_state_indices,
+            use_qk_l2norm=use_qk_l2norm,
+        )
     signature = _attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,

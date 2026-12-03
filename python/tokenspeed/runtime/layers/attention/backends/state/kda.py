@@ -106,6 +106,17 @@ def resolve_kda_backend(kda_backend: str) -> str:
     if platform.is_amd:
         # Named backend policies are NVIDIA-specific; let the registry decide.
         return "auto"
+    if platform.is_npu:
+        # Ascend has no FlashKDA / CuteDSL / cuDNN KDA prefill engines. 'auto'
+        # and 'fla' name the portable policy (no parameter error); explicit
+        # NVIDIA-only named backends are rejected rather than silently
+        # degrading to a different kernel.
+        if kda_backend in ("flashkda", "cutedsl_kda", "cudnn"):
+            raise ValueError(
+                f"--kda-backend {kda_backend} is not supported on NPU (Ascend); "
+                "use 'auto' or 'fla'"
+            )
+        return kda_backend
 
     from tokenspeed_kernel.ops.attention.kda.cute_dsl import cutedsl_kda_supported
 
