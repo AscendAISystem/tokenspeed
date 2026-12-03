@@ -103,6 +103,12 @@ def try_router_gemm_nvfp4(
     The caller retains routing and the unfused fallback. Explicit overrides
     must execute or raise; they are never silently ignored.
     """
+    if current_platform().is_npu:
+        # R-21 NPU bf16 路由承接：NVFP4 私有格式昇腾无原生对应（RK-2），不迁移
+        # 也不尝试选择 NVFP4 专用 kernel——直接短路返回 None，调用方回退到普通
+        # bf16 路由器（self.gate 的 bf16 linear）。MXFP4 重量化路线待人工拍板
+        # （需人工审核项，默认 bf16 承接），本分支不触发任何 nvfp4 专用调用。
+        return None
     if hidden_states.ndim != 2 or router_weight.ndim != 2:
         raise ValueError("router projection requires 2D input and weights")
     if router_weight.shape[1] != hidden_states.shape[1]:
