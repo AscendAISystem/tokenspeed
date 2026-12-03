@@ -52,7 +52,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeCascadeRows,
 )
-from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.backends.support import (
+    CudaGraphSupport,
+    TreeSupport,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
@@ -136,6 +139,15 @@ class MHAAttnBackend(PagedAttentionBackend):
     stale.
     """
 
+    # FIA v1/v2 take per-request KV lengths as a host ``SymInt[]`` list, not a
+    # device tensor, so an ACL-graph replayed decode bakes whatever list was
+    # present at capture. The NPU decode path used a ``[1] * batch`` list while
+    # capturing, which made every replayed step attend only the first key and
+    # drift off the prompt. A graph cannot carry a dynamic per-step KV length
+    # through these ops, so the only correct NPU decode is eager.
+    cuda_graph_support: CudaGraphSupport = CudaGraphSupport(
+        decode_graph=not current_platform().is_npu,
+    )
     # Every kernel call site forwards layer.sliding_window_size.
     supports_layer_sliding_window: bool = True
     # Set from the resolved kernel solution in __init__: a token sink reaches
