@@ -417,6 +417,9 @@ def grammar_tokenizer_info(tokenizer, vocab_size: int, eos_token_ids) -> str:
     """The vocabulary the grammar compiler works over, serialized: as
     xgrammar's Hugging Face integration builds it, ending a grammar on the model's
     EOS ids and the tokenizer's own and extra stop ids."""
+    from tokenspeed.runtime.grammar.base_grammar_backend import require_xgrammar
+
+    require_xgrammar()
     from xgrammar import TokenizerInfo
 
     stop_token_ids = None

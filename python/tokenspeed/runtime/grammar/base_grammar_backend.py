@@ -24,6 +24,32 @@
 
 """The grammar interface the data plane drives, and the bitmask apply."""
 
+from tokenspeed_kernel.platform import current_platform
+
+# xgrammar ships as a CUDA-only wheel (``tokenspeed-xgrammar``); NPU
+# supports only ``--grammar-backend none``.
+_XGRAMMAR_NPU_ERROR = (
+    "grammar backend 'xgrammar' is not available on NPU (xgrammar is "
+    "CUDA-only); use --grammar-backend none"
+)
+
+
+def xgrammar_available() -> bool:
+    """Whether the xgrammar grammar backend can run on this platform.
+
+    xgrammar is a CUDA-only wheel, so NPU supports only
+    ``--grammar-backend none``. Callers that build grammar settings even
+    when the backend is off (e.g. reasoning usage accounting) use this to
+    degrade gracefully instead of importing xgrammar.
+    """
+    return not current_platform().is_npu
+
+
+def require_xgrammar() -> None:
+    """Raise a clear error when xgrammar is requested on NPU."""
+    if not xgrammar_available():
+        raise ValueError(_XGRAMMAR_NPU_ERROR)
+
 
 class BaseGrammarObject:
     """A request's grammar matcher as the data plane drives it: the bitmask
@@ -40,6 +66,7 @@ def get_apply_vocab_mask_func(grammar_backend: str):
     wired up today; add branches here when new backends are added.
     """
     if grammar_backend == "xgrammar":
+        require_xgrammar()
 
         from xgrammar import apply_token_bitmask_inplace
 

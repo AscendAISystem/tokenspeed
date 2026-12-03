@@ -58,6 +58,7 @@ import dataclasses
 import json
 from typing import Any
 
+from tokenspeed.runtime.grammar.base_grammar_backend import xgrammar_available
 from tokenspeed.runtime.grammar.inkling2_json import (
     MessageBoundary,
     inkling2_boundary,
@@ -170,6 +171,12 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
     if model is None:
         return None
 
+    if not xgrammar_available():
+        # NPU: xgrammar is CUDA-only, so no reasoning markers; the host
+        # disables reasoning usage accounting instead of crashing while
+        # building host config.
+        return None
+
     import xgrammar
 
     fmt = xgrammar.get_builtin_structural_tag(model=model, reasoning="auto").format
@@ -207,6 +214,10 @@ def structural_tag_for_reasoning_response(
     Returns ``None`` if ``reasoning_parser`` has no supported layout —
     the caller should leave the user's constraint unchanged in that case.
     """
+    if not xgrammar_available():
+        # NPU: xgrammar is CUDA-only; there is no structural tag to build,
+        # so the schema constraint falls back to the unwrapped path.
+        return None
     if reasoning_parser == "longcat_xml":
         return _structural_tag_for_longcat(
             content_format, prompt_opens_reasoning=prompt_opens_reasoning
@@ -372,6 +383,13 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     prompt tokens and delimiters, continues a prompt-opened reasoning block,
     and counts committed reasoning tokens even without a generated closer.
     """
+    if not xgrammar_available():
+        # NPU: xgrammar is CUDA-only; no reasoning grammar (tags or markers).
+        # JSON schema constraints then apply to the whole reply (or are
+        # rejected by ``--grammar-backend none``), and reasoning usage
+        # accounting is disabled.
+        return None
+
     from xgrammar.structural_tag import JSONSchemaFormat
 
     tags = [

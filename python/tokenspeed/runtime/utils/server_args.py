@@ -1430,6 +1430,7 @@ class ServerArgs:
             )
         if (
             self._beam_checkpoint
+            and not current_platform().is_npu
             and self._grammar_backend_unset
             and self.grammar_backend == "none"
         ):
