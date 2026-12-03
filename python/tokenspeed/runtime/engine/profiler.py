@@ -195,14 +195,57 @@ def _merge_host_spans(
             shutil.copyfileobj(source, sink)
 
 
+def _profiler_module():
+    """Profiler namespace for the active platform.
+
+    ``torch.profiler`` on NVIDIA/AMD, ``torch_npu.profiler`` on Ascend. The
+    submodules expose the same ``profile`` / ``ProfilerActivity`` /
+    ``_ExperimentalConfig`` surface, so call sites stay identical.
+    """
+    from tokenspeed_kernel.platform import current_platform
+
+    if current_platform().is_npu:
+        import torch_npu.profiler
+
+        return torch_npu.profiler
+    return torch.profiler
+
+
+def _export_trace(torch_profiler, path: str) -> None:
+    """Export ``torch_profiler``'s trace to ``path`` (gzip json).
+
+    ``torch.profiler`` writes gzip directly; ``torch_npu.profiler`` requires a
+    plain ``.json`` output path, so on NPU export to a temporary json and gzip
+    it into place (the project's trace filename convention stays ``.json.gz``).
+    """
+    from tokenspeed_kernel.platform import current_platform
+
+    if current_platform().is_npu:
+        raw_json = path[:-3] if path.endswith(".gz") else f"{path}.json"
+        torch_profiler.export_chrome_trace(raw_json)
+        if path.endswith(".gz") and raw_json != path:
+            with open(raw_json, "rb") as source, gzip.open(path, "wb") as sink:
+                shutil.copyfileobj(source, sink)
+            os.remove(raw_json)
+        return
+    torch_profiler.export_chrome_trace(path)
+
+
 def _all_thread_profile_config():
     # The process-global flag also covers workers created before profiling.
     if not isinstance(
         getattr(torch.autograd.profiler, "_is_profiler_enabled", None), bool
     ):
         raise RuntimeError("missing process-global profiler state")
+    profiler_module = _profiler_module()
     try:
-        return torch.profiler._ExperimentalConfig(profile_all_threads=True)
+        from tokenspeed_kernel.platform import current_platform
+
+        if current_platform().is_npu:
+            # torch_npu.profiler._ExperimentalConfig has no profile_all_threads
+            # knob; default config is sufficient for all-thread phase profiling.
+            return profiler_module._ExperimentalConfig()
+        return profiler_module._ExperimentalConfig(profile_all_threads=True)
     except (AttributeError, TypeError) as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -401,9 +444,14 @@ class Profiler:
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
 
+        profiler_module = _profiler_module()
         activity_map = {
-            "CPU": torch.profiler.ProfilerActivity.CPU,
-            "GPU": torch.profiler.ProfilerActivity.CUDA,
+            "CPU": profiler_module.ProfilerActivity.CPU,
+            "GPU": (
+                profiler_module.ProfilerActivity.NPU
+                if _profiler_module().__name__ == "torch_npu.profiler"
+                else profiler_module.ProfilerActivity.CUDA
+            ),
         }
         torchprof_activities = [
             activity_map[a] for a in activities if a in activity_map
@@ -417,7 +465,7 @@ class Profiler:
                     success=False,
                     message=f"This PyTorch runtime cannot provide all-thread phase profiling: {exc}",
                 )
-            self.torch_profiler = torch.profiler.profile(
+            self.torch_profiler = profiler_module.profile(
                 activities=torchprof_activities,
                 with_stack=with_stack if with_stack is not None else True,
                 record_shapes=record_shapes if record_shapes is not None else False,
@@ -520,7 +568,7 @@ class Profiler:
                 f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
             )
             if self._host_spans is None:
-                self.torch_profiler.export_chrome_trace(trace_path)
+                _export_trace(self.torch_profiler, trace_path)
             else:
                 spans, threads = self._host_spans.stop()
                 _export_with_host_spans(
