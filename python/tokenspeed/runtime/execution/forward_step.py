@@ -26,7 +26,7 @@ import gc
 import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -1187,7 +1187,7 @@ class ForwardStepRunner:
 
     def decode_graph_for_profile(
         self, *, bs: int, query_tokens: int, variant: str
-    ) -> torch.cuda.CUDAGraph | None:
+    ) -> Any | None:
         """Look up a captured startup tier by its logical request/query extents.
 
         None means the tier was not captured and must not be measured. Graph
@@ -1225,7 +1225,7 @@ class ForwardStepRunner:
         try:
             yield prepare
         finally:
-            torch.cuda.synchronize(self.device)
+            self.device_module.synchronize(self.device)
             self._init_capture_metadata(bs)
 
     def _init_capture_metadata(self, bs: int, *, query_tokens: int | None = None):
