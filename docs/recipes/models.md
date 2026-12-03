@@ -1644,6 +1644,130 @@ TORCH_NCCL_BLOCKING_WAIT=1 tokenspeed serve openai/gpt-oss-120b \
 
 This backend supports at most 1024 prefill or decode tokens per rank.
 
+### GPT-OSS-20B on Ascend NPU
+
+The Ascend path supports GPT-OSS-20B on one or more 910B3 (A2) NPUs. It uses
+the normal TokenSpeed scheduler and paged KV cache. The runtime captures
+fixed-shape decode batches as ACL Graphs; the prefill graph is explicitly
+disabled in this recipe. GPT-OSS attention sinks map to FIA v2
+`learnable_sink`, while sliding-window layers trim the cache to the most recent
+window and full-attention layers keep the full history.
+
+The validated environment is Ascend 910B3 (A2), CANN 9.2.0, PyTorch 2.10.0,
+`torch_npu` 2.10.0, Triton 3.5.0, Triton-Ascend 3.2.2, and Transformers 5.12.0.
+The other Ascend recipes in this repository baseline CANN 9.0.0. Set
+`TOKENSPEED_CANN_ROOT` when CANN is installed outside the default
+`/usr/local/Ascend/cann-9.0.0` path.
+
+From the repository root, install the Ascend dependencies, source CANN, and
+expose the source packages:
+
+```bash
+test/ci_system/install_triton_ascend.sh
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+```
+
+The install script defaults to Triton-Ascend 3.2.1; the GPT-OSS-20B validation
+used 3.2.2, so request it explicitly when needed:
+
+```bash
+TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 test/ci_system/install_triton_ascend.sh
+```
+
+The script builds `tokenspeed-engine` from this checkout in editable mode. Do
+not substitute the PyPI `tokenspeed-engine 0.1.1` package: it lacks
+`SharedL2Config`, which the current runtime imports.
+
+A single-card launch:
+
+```bash
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 1 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+Add `--tensor-parallel-size 2 --dense-tp-size 2 --moe-tp-size 2` and expose
+two NPUs for TP2:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 2 \
+  --dense-tp-size 2 \
+  --moe-tp-size 2 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+For expert parallelism over the same two cards, replace the dense and MoE TP
+flags with `--tensor-parallel-size 2 --ep-size 2`:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 2 \
+  --ep-size 2 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+Known limitations on 910B3:
+
+- The 910B3 SoC has no native MXFP4 compute. `--quantization mxfp4` loads the
+  checkpoint and dequantizes the dense weights to BF16; results are numerically
+  equivalent, but throughput is lower than native MXFP4 hardware.
+- Only greedy sampling is validated. `--sampling-backend greedy` always
+  performs argmax, so send `temperature=0`. The `ascend_full` sampling path
+  needs the external `flash_ops` package, which is not installed by default.
+- Decode ACL Graph capture works. Before each replay the runtime updates the
+  FIA KV lengths per captured record, so paged decode stays correct across
+  batches.
+- This recipe explicitly passes `--disable-prefill-graph`. Do not pass
+  `--enforce-eager`, because that would also disable the decode ACL Graph.
+  `--disable-pdl` is a hard NPU requirement.
+
 ## DeepSeek V4.1-Flash
 
 The B200 and AMD GSM8K CI jobs, the GB300 Slurm 1P1D GSM8K job, and the
