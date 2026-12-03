@@ -1015,6 +1015,34 @@ def mm(
             op="mm",
         )
 
+    if (
+        current_platform().is_npu
+        and plan is None
+        and solution is None
+        and override is None
+        and alpha is None
+        and quant in (None, "none")
+        and A_scales is None
+        and B_scales is None
+    ):
+        # NPU dense GEMM: torch matmul natively serves both weight layouts
+        # (the portable torch/Triton store assumes an [N, K] weight and misreads
+        # a [K, N] view). A square B is a weight in [N, K] convention; only a
+        # non-square B whose leading dim equals K is a genuine [K, N] view.
+        # Keep the CUDA/CPU selection path untouched.
+        if B.shape[0] == K and B.shape[-1] != K:
+            output = torch.matmul(A, B)
+        else:
+            output = torch.matmul(A, B.transpose(-1, -2))
+        if output.dtype != out_dtype:
+            output = output.to(out_dtype)
+        if bias is not None:
+            output = output + bias.to(dtype=output.dtype)
+        if out is not None:
+            out.copy_(output)
+            return out
+        return output
+
     # A dense layer's large-M arm reaches mm directly, while small M can
     # select mv. Expose those branches at the shared kernel boundary.
     if (
