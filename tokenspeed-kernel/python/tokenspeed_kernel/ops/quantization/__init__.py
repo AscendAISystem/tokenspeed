@@ -639,6 +639,14 @@ def quantize_mxfp8(
 
     """
 
+    if current_platform().is_npu:
+        # R-42: MXFP8 (FP8 data + UE8M0 vector scales) has no Ascend kernel in
+        # the deployed torch_npu; NPU keeps bf16 KV cache. MHA backend forces
+        # is_mxfp8=False on NPU; this guard keeps a stray call from falling
+        # into select_kernel (no registered mxfp8 solution).
+        raise NotImplementedError(
+            "MXFP8 quantization is not enabled on NPU (bf16 KV cache fallback, R-42)"
+        )
     traits = {}
     signature = format_signature(x=dense_tensor_format(x.dtype))
     kernel = select_kernel(
