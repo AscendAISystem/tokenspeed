@@ -674,7 +674,9 @@ class LogitsProcessor(nn.Module):
         )
         if key not in self._LOGITS_AG_STATES:
             self._LOGITS_AG_STATES[key] = create_state(
-                group=pg_manager.get_process_group("nccl", self.tp_group),
+                # R-36/A14: the process group rides the device backend (nccl on
+                # NVIDIA, hccl on NPU) instead of a hard-coded "nccl" group.
+                group=pg_manager.get_device_process_group(self.tp_group),
                 rank_in_group=self.tp_rank,
                 max_tokens=self._logits_ag_max_tokens,
                 hidden_size=vocab_padded * words_per_logit,

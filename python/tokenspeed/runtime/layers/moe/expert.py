@@ -413,8 +413,9 @@ class MoELayer(torch.nn.Module):
         deepep_low_latency_max_num_tokens_per_gpu = None
         if self._spec.use_deepep:
             mapping = global_server_args_dict["mapping"]
-            process_group = pg_manager.get_process_group(
-                "nccl",
+            # R-36/A14: DeepEP only runs over the device backend's groups;
+            # ride _device_backend (nccl / hccl) instead of a hard-coded "nccl".
+            process_group = pg_manager.get_device_process_group(
                 mapping.moe.tp_ep_group,
             )
             deepep_mode = get_deepep_mode().value

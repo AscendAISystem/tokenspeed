@@ -27,6 +27,8 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
+from tokenspeed_kernel.platform import current_platform
+
 from tokenspeed.runtime.distributed.mapping import Group, Mapping
 from tokenspeed.runtime.utils import get_colorful_logger
 
@@ -79,7 +81,11 @@ class ProcessGroupManager:
             tuple[str, str | None], dict[Group, dist.ProcessGroup]
         ] = {}
         self._pg_timeout: timedelta | None = None
-        self._device_backend = "nccl"
+        # A14/R-36: the device backend defaults to the platform's accelerator
+        # collective (nccl on NVIDIA, hccl on NPU). init_distributed overwrites
+        # it with the caller's explicit backend; this default keeps pre-init
+        # group lookups on the right backend instead of a hard-coded "nccl".
+        self._device_backend = "hccl" if current_platform().is_npu else "nccl"
         # Set by init_emulated_rank_zero: one group per backend holding only
         # this process, standing in for every logical group.
         self._emulated_rank_groups: dict[str, dist.ProcessGroup] | None = None
@@ -92,10 +98,15 @@ class ProcessGroupManager:
         self,
         mapping: Mapping,
         distributed_init_method: str = "env://",
-        backend: str = "nccl",
+        backend: str | None = None,
         timeout: int | None = None,
         device_id: "torch.device | None" = None,
     ) -> None:
+        # A14/R-36: when the caller does not name a backend, default to the
+        # platform's device backend (nccl / hccl) instead of a hard-coded
+        # "nccl", so NPU initializes HCCL by default.
+        if backend is None:
+            backend = "hccl" if current_platform().is_npu else "nccl"
         self._init_world(
             world_size=mapping.world_size,
             rank=mapping.rank,
