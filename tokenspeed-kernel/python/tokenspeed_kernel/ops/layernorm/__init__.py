@@ -262,6 +262,53 @@ def gated_residual_combine_norm(
     )
 
 
+def _npu_gated_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor | None,
+    eps: float,
+    group: int,
+    norm_before_gate: bool,
+    sigmoid_gate: bool,
+    fp8_scale: torch.Tensor | None,
+) -> torch.Tensor:
+    """Ascend torch composition of :func:`gated_rmsnorm` (R-15 selection point).
+
+    Computes each group's RMSNorm in FP32 and applies the silu/sigmoid gate and
+    the norm weight, rounding once to ``x``'s dtype. The portable Triton kernel
+    cannot run on Ascend (it queries CUDA properties), so this branch is the NPU
+    implementation.
+    """
+    if fp8_scale is not None:
+        raise NotImplementedError(
+            "gated_rmsnorm FP8 output is not supported on NPU"
+        )
+    orig_shape = x.shape
+    width = x.shape[-1]
+    rows = x.reshape(-1, group).float()
+
+    def gate_fn(t: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(t) if sigmoid_gate else torch.nn.functional.silu(t)
+
+    def rms(t: torch.Tensor) -> torch.Tensor:
+        var = t.pow(2).mean(dim=-1, keepdim=True)
+        return t * torch.rsqrt(var + eps)
+
+    if z is None:
+        normed = rms(rows)
+    else:
+        zr = z.reshape(-1, group).float()
+        if norm_before_gate:
+            normed = rms(rows) * gate_fn(zr)
+        else:
+            normed = rms(rows * gate_fn(zr))
+    if weight.shape[-1] == group:
+        out = normed * weight.float()
+    else:
+        out = normed.reshape(-1, width) * weight.float()
+    return out.to(x.dtype).reshape(orig_shape)
+
+
 def gated_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -298,6 +345,17 @@ def gated_rmsnorm(
         The normalized tensor, shaped like ``x``.
     """
     group = x.shape[-1] if group_size is None else int(group_size)
+    if current_platform().is_npu:
+        return _npu_gated_rmsnorm(
+            x,
+            weight,
+            z,
+            eps,
+            group,
+            norm_before_gate,
+            sigmoid_gate,
+            fp8_scale,
+        )
     kernel = select_kernel(
         "layernorm",
         "gated_rmsnorm",
