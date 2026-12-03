@@ -172,9 +172,9 @@ def reasoning_block_markers(reasoning_parser: str) -> tuple[str, str] | None:
         return None
 
     if not xgrammar_available():
-        # NPU: xgrammar is CUDA-only, so no reasoning markers; the host
-        # disables reasoning usage accounting instead of crashing while
-        # building host config.
+        # xgrammar is not installed: no reasoning markers; the host disables
+        # reasoning usage accounting instead of crashing while building host
+        # config.
         return None
 
     import xgrammar
@@ -215,8 +215,8 @@ def structural_tag_for_reasoning_response(
     the caller should leave the user's constraint unchanged in that case.
     """
     if not xgrammar_available():
-        # NPU: xgrammar is CUDA-only; there is no structural tag to build,
-        # so the schema constraint falls back to the unwrapped path.
+        # xgrammar is not installed: there is no structural tag to build, so
+        # the schema constraint falls back to the unwrapped path.
         return None
     if reasoning_parser == "longcat_xml":
         return _structural_tag_for_longcat(
@@ -384,7 +384,7 @@ def reasoning_grammar(reasoning_parser: str, tokenizer) -> ReasoningGrammar | No
     and counts committed reasoning tokens even without a generated closer.
     """
     if not xgrammar_available():
-        # NPU: xgrammar is CUDA-only; no reasoning grammar (tags or markers).
+        # xgrammar is not installed: no reasoning grammar (tags or markers).
         # JSON schema constraints then apply to the whole reply (or are
         # rejected by ``--grammar-backend none``), and reasoning usage
         # accounting is disabled.

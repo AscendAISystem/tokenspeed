@@ -24,31 +24,36 @@
 
 """The grammar interface the data plane drives, and the bitmask apply."""
 
-from tokenspeed_kernel.platform import current_platform
+import importlib.util
 
-# xgrammar ships as a CUDA-only wheel (``tokenspeed-xgrammar``); NPU
-# supports only ``--grammar-backend none``.
-_XGRAMMAR_NPU_ERROR = (
-    "grammar backend 'xgrammar' is not available on NPU (xgrammar is "
-    "CUDA-only); use --grammar-backend none"
+# xgrammar ships as ``tokenspeed-xgrammar``. It is not CUDA-only: the wheel
+# bundles a torch_native backend that xgrammar's matcher selects when
+# ``logits.device.type == "npu"`` (matcher.py), so NPU runs it through the
+# torch_native path. Availability therefore means "the package is
+# importable", not a platform check. ``--grammar-backend none`` remains a
+# legal explicit opt-out.
+_XGRAMMAR_INSTALL_ERROR = (
+    "grammar backend 'xgrammar' requires the 'tokenspeed-xgrammar' package; "
+    "install it (pip install tokenspeed-xgrammar) or use --grammar-backend none"
 )
 
 
 def xgrammar_available() -> bool:
     """Whether the xgrammar grammar backend can run on this platform.
 
-    xgrammar is a CUDA-only wheel, so NPU supports only
-    ``--grammar-backend none``. Callers that build grammar settings even
-    when the backend is off (e.g. reasoning usage accounting) use this to
-    degrade gracefully instead of importing xgrammar.
+    xgrammar is importable on any platform that has ``tokenspeed-xgrammar``
+    installed (NPU included: its matcher selects the torch_native backend
+    for ``logits.device.type == "npu"``). Callers that build grammar
+    settings even when the backend is off (e.g. reasoning usage accounting)
+    use this to degrade gracefully instead of importing xgrammar.
     """
-    return not current_platform().is_npu
+    return importlib.util.find_spec("xgrammar") is not None
 
 
 def require_xgrammar() -> None:
-    """Raise a clear error when xgrammar is requested on NPU."""
+    """Raise a clear error when xgrammar is requested but not installed."""
     if not xgrammar_available():
-        raise ValueError(_XGRAMMAR_NPU_ERROR)
+        raise ValueError(_XGRAMMAR_INSTALL_ERROR)
 
 
 class BaseGrammarObject:
