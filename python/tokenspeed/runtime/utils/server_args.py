@@ -32,6 +32,8 @@ from typing import Literal
 
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.grammar.base_grammar_backend import xgrammar_available
+
 from tokenspeed.runtime.configs.checkpoints import CheckpointConfig
 from tokenspeed.runtime.configs.numerics import (
     BITWISE_ENVELOPES,
@@ -1430,7 +1432,7 @@ class ServerArgs:
             )
         if (
             self._beam_checkpoint
-            and not current_platform().is_npu
+            and xgrammar_available()
             and self._grammar_backend_unset
             and self.grammar_backend == "none"
         ):
