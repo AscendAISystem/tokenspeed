@@ -47,6 +47,7 @@ from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.env import envs
 
 _is_blackwell = current_platform().is_blackwell
+_is_npu = current_platform().is_npu
 
 
 class GatedMLPFusion(enum.Enum):
@@ -73,8 +74,12 @@ def _supports(
     gate_up_method = gate_up_proj.quant_method
     down_method = down_proj.quant_method
     if fusion.is_nvfp4_gemm_swiglu_quant:
+        # R-39/R-41: NVFP4 GEMM+SwiGLU is an NVIDIA-private format
+        # (CuTe-DSL). NPU does not enable the fused NVFP4 kernel and falls
+        # back to the bf16 gate/up + down path (see GatedMLP.forward).
         return (
-            envs.TOKENSPEED_NVFP4_GEMM_SWIGLU_NVFP4_QUANT.get()
+            not _is_npu
+            and envs.TOKENSPEED_NVFP4_GEMM_SWIGLU_NVFP4_QUANT.get()
             and _is_blackwell
             and isinstance(gate_up_method, Nvfp4LinearMethod)
             and isinstance(down_method, Nvfp4LinearMethod)
@@ -181,7 +186,7 @@ class GatedMLP(nn.Module):
         """Run the MLP; ``x_nvfp4`` is gate_up_proj's input when its producer quantized ``x``."""
         if x.shape[0] == 0:
             return x
-        if self.fusion.is_nvfp4_gemm_swiglu_quant:
+        if self.fusion.is_nvfp4_gemm_swiglu_quant and not _is_npu:
             if x_nvfp4 is None:
                 x_nvfp4 = fp4_quantize(x, self.gate_up_proj.input_scale_inv)
             activated = nvfp4_gemm_swiglu_nvfp4_quant(

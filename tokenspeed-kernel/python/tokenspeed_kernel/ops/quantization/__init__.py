@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import SelectedKernel, select_kernel
 from tokenspeed_kernel.signature import (
@@ -700,6 +701,14 @@ def quantize_nvfp4(
         "scale_layout": scale_layout,
         "has_scale": scale is not None,
     }
+    if current_platform().is_npu:
+        # R-41: NVFP4 is an NVIDIA-private packed format (E2M1x2 + E4M3
+        # block scales) with no Ascend kernel. NPU keeps bf16 weights; the
+        # fused NVFP4 GEMM path in GatedMLP is likewise disabled (R-39).
+        raise NotImplementedError(
+            "NVFP4 quantization is not enabled on NPU (bf16 fallback); "
+            "use bf16 weights or MXFP4 via mxfp4_linear"
+        )
     signature = format_signature(x=dense_tensor_format(x.dtype))
     kernel = select_kernel(
         "quantization",
