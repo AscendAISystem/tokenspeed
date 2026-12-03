@@ -23,9 +23,15 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.platform import CapabilityRequirement, current_platform
 from tokenspeed_kernel.profiling import kernel_scope
+from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    dense_tensor_format,
+    format_signature,
+    format_signatures,
+)
 
 __all__ = ["tree_window_attention"]
 
@@ -99,7 +105,14 @@ def tree_window_attention(
         k_cache=dense_tensor_format(k_cache.dtype),
         v_cache=dense_tensor_format(v_cache.dtype),
     )
-    kernel = select_kernel("attention", "tree_window", signature)
+    # Platform-conditional dispatch: on Ascend the torch_npu solution (FIA +
+    # tree-index organization) is the only one matching the vendor, and it is
+    # requested explicitly so the portable Triton leaf (nvidia/amd) is never
+    # a fallback candidate here.
+    solution = "torch_npu" if current_platform().is_npu else None
+    kernel = select_kernel(
+        "attention", "tree_window", signature, solution=solution
+    )
     with kernel_scope(
         "attention",
         "tree_window",
@@ -127,3 +140,23 @@ def tree_window_attention(
 
 
 import tokenspeed_kernel.ops.attention.tree.triton  # noqa: E402,F401
+
+
+if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.tree import (  # noqa: E402
+        tree_window_attention as _torch_npu_tree_window_attention,
+    )
+
+    @register_kernel(
+        "attention",
+        "tree_window",
+        name="torch_npu_tree_window_attention",
+        solution="torch_npu",
+        capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+        signatures=format_signatures(
+            ("q", "k_cache", "v_cache"), "dense", {torch.float16, torch.bfloat16}
+        ),
+        priority=Priority.PERFORMANT,
+    )
+    def torch_npu_tree_window_attention(*args, **kwargs):
+        return _torch_npu_tree_window_attention(*args, **kwargs)
