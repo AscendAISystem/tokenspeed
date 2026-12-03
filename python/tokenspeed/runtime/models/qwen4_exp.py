@@ -31,6 +31,7 @@ from typing import Any
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import (
@@ -127,7 +128,9 @@ class _Qwen4ExpRMSNormGated(nn.Module):
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """Normalize each head (``weight``'s width) of ``x``'s rows on its own."""
         head_dim = self.weight.shape[0]
-        if x.device.type == "cuda":
+        if x.device.type == "cuda" or current_platform().is_npu:
+            # R-18 NPU: route through gated_rmsnorm, whose Ascend branch
+            # (npu_rms_norm + sigmoid gate) is the shared torch composition.
             return rmsnorm_fn(
                 x,
                 self.weight,

@@ -24,11 +24,26 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel.ops.residual._cute_dsl import gated_boundary as _cute_dsl
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
 
 # Widest row the Triton kernel holds in one block.
 _TRITON_MAX_WIDTH = 65536
+
+
+def _torch_residual_gate_coefficients(
+    gate: torch.Tensor, temperature: float, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ascend torch composition of :func:`residual_gate_coefficients`.
+
+    Replicates the Triton kernel: ``beta = sigmoid(gate / temperature)`` and
+    ``alpha = sqrt(max(sigmoid(-gate/temperature) * (1 + beta), eps))``.
+    """
+    scaled = gate.float() / temperature
+    beta = torch.sigmoid(scaled)
+    alpha = torch.sqrt(torch.clamp(torch.sigmoid(-scaled) * (1.0 + beta), min=eps))
+    return alpha.to(torch.float32), beta.to(torch.float32)
 
 
 def boundary_gathers_mailbox(rows: int, width: int, ranks: int) -> bool:
@@ -68,6 +83,12 @@ def residual_gate_coefficients(
         ``(alpha, beta)``: FP32 ``[width]`` coefficients of the stream and of
         the branch.
     """
+    if current_platform().is_npu:
+        # R-27 NPU: torch composition (the Triton/CuTe boundary kernels are
+        # CUDA-only; GatedResidualSimple's HC path uses gated_residual_mix /
+        # gated_residual_combine which dispatch to their own torch_npu
+        # branches).
+        return _torch_residual_gate_coefficients(gate, temperature, eps)
     kernel = select_kernel(
         "residual",
         "residual_gate_coefficients",
@@ -134,6 +155,17 @@ def post_norm_residual_pre_norm(
         residual, and the pre-normed rows in FP32 and BF16, or ``None`` for
         both when ``pre_weight`` is None.
     """
+    if current_platform().is_npu:
+        # R-27 NPU: the boundary family (post_norm_residual_pre_norm) is not
+        # consumed by Qwen4-Exp's GatedResidualSimple (which uses
+        # gated_residual_mix / gated_residual_combine / combine_norm, all
+        # with torch_npu branches). Fail loudly here rather than route to the
+        # CUDA-only Triton kernels; adapt when a consumer needs it on NPU.
+        raise NotImplementedError(
+            "post_norm_residual_pre_norm is not served on NPU (boundary "
+            "family); GatedResidualSimple HC uses the torch_npu mix/combine "
+            "branches"
+        )
     kernel = select_kernel(
         "residual",
         "post_norm_residual_pre_norm",

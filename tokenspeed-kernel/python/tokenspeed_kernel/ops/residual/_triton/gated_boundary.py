@@ -73,6 +73,14 @@ def triton_residual_gate_coefficients(
     gate: torch.Tensor, temperature: float, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Triton kernel of :func:`tokenspeed_kernel.ops.residual.residual_gate_coefficients`."""
+    if current_platform().is_npu:
+        # R-27 NPU: the dispatcher routes this family to torch composition;
+        # the portable Triton boundary kernels are CUDA-only (they poll CUDA
+        # mailbox words and require CUDA tensors).
+        raise NotImplementedError(
+            "residual boundary Triton kernels are CUDA-only; the dispatcher "
+            "routes NPU to torch composition"
+        )
     if gate.ndim != 1:
         raise ValueError("gate must be a [width] vector")
     if not gate.is_cuda:
@@ -215,6 +223,13 @@ def triton_post_norm_residual_pre_norm(
     branch_ranks: int,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return the residual stream and both normalized input dtypes."""
+    if current_platform().is_npu:
+        # R-27 NPU: the dispatcher routes this boundary family to torch
+        # composition; these Triton kernels are CUDA-only.
+        raise NotImplementedError(
+            "post_norm_residual_pre_norm Triton kernel is CUDA-only; the "
+            "dispatcher routes NPU to torch composition"
+        )
     return _launch_post_norm_residual_pre_norm(
         stream,
         branch,
