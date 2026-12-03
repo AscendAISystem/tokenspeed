@@ -29,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -39,6 +39,11 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 
 logger = get_colorful_logger(__name__)
+
+
+def _device_module():
+    """Accelerator device module (torch.cuda on NVIDIA, torch_npu.npu on NPU)."""
+    return torch.get_device_module()
 
 # Unset: on wherever the configuration is eligible; "1": required; "0": off.
 DRAFT_GRAPH_OVERLAP_ENV = "TOKENSPEED_DRAFT_GRAPH_OVERLAP"
@@ -142,10 +147,10 @@ def resolve_draft_overlap(
 class RoundFence:
     """Keep both completion events and their graph alive until result retirement."""
 
-    done: torch.cuda.Event
-    outputs_done: torch.cuda.Event
-    graph: torch.cuda.CUDAGraph
-    prefix_ready: torch.cuda.Event
+    done: _device_module().Event
+    outputs_done: _device_module().Event
+    graph: Any
+    prefix_ready: _device_module().Event
 
     def synchronize(self) -> None:
         self.done.synchronize()
@@ -153,8 +158,8 @@ class RoundFence:
 
 @dataclass
 class _PendingRound:
-    graph: torch.cuda.CUDAGraph
-    execution_stream: torch.cuda.Stream
+    graph: Any
+    execution_stream: _device_module().Stream
     fence: RoundFence | None
 
 
@@ -168,9 +173,9 @@ class DecodeGraphOverlap:
     """
 
     def __init__(self) -> None:
-        self.round_stream = torch.cuda.Stream()
-        self._events: dict[torch.cuda.CUDAGraph, torch.cuda.Event] = {}
-        self._capture_event: torch.cuda.Event | None = None
+        self.round_stream = _device_module().Stream()
+        self._events: dict[Any, _device_module().Event] = {}
+        self._capture_event: _device_module().Event | None = None
         self._prefix_records = 0
         self._pending: _PendingRound | None = None
         self._batch: tuple[tuple[int, int], ...] = ()
@@ -188,10 +193,10 @@ class DecodeGraphOverlap:
         self._batch = admissions
 
     @contextmanager
-    def capture(self, graph: torch.cuda.CUDAGraph) -> Generator[None, None, None]:
+    def capture(self, graph: Any) -> Generator[None, None, None]:
         if self._capture_event is not None or self._pending is not None:
             raise RuntimeError("overlap capture requires no active capture or round")
-        ready = torch.cuda.Event(external=True)
+        ready = _device_module().Event(external=True)
         self._capture_event = ready
         self._prefix_records = 0
         try:
@@ -215,31 +220,31 @@ class DecodeGraphOverlap:
                 raise RuntimeError("draft prefix recorded more than once")
             self._capture_event.record()
 
-    def replay(self, graph: torch.cuda.CUDAGraph, *, live_rows: int) -> None:
+    def replay(self, graph: Any, *, live_rows: int) -> None:
         if self._pending is not None:
             raise RuntimeError("model graph replay before pending draft settled")
         if live_rows == 0:
             graph.replay()
             return
         ready = self._events[graph]
-        execution = torch.cuda.current_stream()
+        execution = _device_module().current_stream()
         self.round_stream.wait_stream(execution)
-        with torch.cuda.stream(self.round_stream):
+        with _device_module().stream(self.round_stream):
             graph.replay()
         execution.wait_event(ready)
         self._pending = _PendingRound(graph, execution, None)
 
     def fence_outputs(
-        self, outputs_done: torch.cuda.Event
-    ) -> RoundFence | torch.cuda.Event:
+        self, outputs_done: _device_module().Event
+    ) -> RoundFence | _device_module().Event:
         """Return one result fence covering real candidates and output copies."""
         pending = self._pending
         if pending is None:
             return outputs_done
         if pending.fence is not None:
             raise RuntimeError("output completion fenced twice")
-        done = torch.cuda.Event()
-        with torch.cuda.stream(self.round_stream):
+        done = _device_module().Event()
+        with _device_module().stream(self.round_stream):
             self.round_stream.wait_event(outputs_done)
             done.record()
         fence = RoundFence(

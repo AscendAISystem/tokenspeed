@@ -36,7 +36,9 @@ def _hip_graph_capture() -> bool:
     synchronization costs far more than the branch overlap recovers, so a
     stream fork keeps its branches on the capturing stream.
     """
-    return torch.version.hip is not None and torch.cuda.is_current_stream_capturing()
+    return torch.version.hip is not None and (
+        torch.get_device_module().is_current_stream_capturing()
+    )
 
 
 class StreamFork:

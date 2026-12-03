@@ -258,7 +258,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        alt_stream: torch.cuda.Stream | None = None,
+        alt_stream: Any | None = None,
         *,
         enable_fp8_attn_proj: bool,
     ) -> None:
@@ -577,13 +577,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     ):
         projection_input = hidden_states if hidden_fp8 is None else hidden_fp8
         if self._split_in_proj:
-            main_stream = torch.cuda.current_stream(hidden_states.device)
+            device_module = torch.get_device_module(hidden_states.device.type)
+            main_stream = device_module.current_stream(hidden_states.device)
             # Events fork after input production and join before either output
             # is consumed. PDL remains local to each stream, including in graphs.
             with self._ba_fork.scope(enable=True, overlap=True) as fork:
                 with fork.branch():
                     hidden_states.record_stream(
-                        torch.cuda.current_stream(hidden_states.device)
+                        device_module.current_stream(hidden_states.device)
                     )
                     projected_states_ba, _ = self.in_proj_ba(hidden_states)
                 projected_states_qkvz, _ = self.in_proj_qkvz(projection_input)
@@ -707,7 +708,7 @@ def build_qwen3_5_mlp(
     mapping: Mapping,
     layer_id: int,
     quant_config: QuantizationConfig | None,
-    alt_stream: torch.cuda.Stream | None,
+    alt_stream: Any | None,
     prefix: str,
     is_moe: bool,
 ) -> nn.Module:
@@ -859,7 +860,7 @@ class Qwen3_5LinearDecoderLayer(Qwen3_5DecoderLayer):
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        alt_stream: torch.cuda.Stream | None = None,
+        alt_stream: Any | None = None,
         *,
         enable_fp8_attn_proj: bool,
     ) -> None:
@@ -927,7 +928,7 @@ class Qwen3_5AttentionDecoderLayer(Qwen3_5DecoderLayer):
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        alt_stream: torch.cuda.Stream | None = None,
+        alt_stream: Any | None = None,
         *,
         enable_fp8_attn_proj: bool,
     ) -> None:
@@ -1196,7 +1197,11 @@ class Qwen3_5ForCausalLM(nn.Module):
         # signaling; at decode the join alone idles the GPU for about 15 us
         # per MoE layer, longer than the shared expert takes, so it runs
         # inline there.
-        alt_stream = None if current_platform().is_amd else torch.cuda.Stream()
+        alt_stream = (
+            None
+            if current_platform().is_amd
+            else torch.get_device_module().Stream()
+        )
 
         # Embedding layer
         self.embed_tokens = VocabParallelEmbedding(

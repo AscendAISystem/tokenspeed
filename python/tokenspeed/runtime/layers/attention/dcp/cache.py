@@ -30,10 +30,15 @@ import zlib
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import split_slots_by_owner
+
+
+def _device_module():
+    """Accelerator device module (torch.cuda on NVIDIA, torch_npu.npu on NPU)."""
+    return torch.get_device_module()
 
 from tokenspeed.runtime.distributed.comm_backend import (
     CommBackend,
@@ -542,9 +547,9 @@ class FusedHistoryTransport:
         # fetch slots their kernel reads and the event that ends it (None for
         # a launch that failed): held until the consumer stream waits for the
         # kernel, and for good once the transport is poisoned.
-        self._open: deque[tuple[int, torch.Tensor, torch.cuda.Event | None]] = deque()
+        self._open: deque[tuple[int, torch.Tensor, Any | None]] = deque()
         self._reader: object | None = None
-        self._stream: torch.cuda.Stream | None = None
+        self._stream: Any | None = None
         # The slots' rows per slot, cache dtype and row shape.
         self._rows: dict[tuple[int, torch.dtype, tuple[int, ...]], torch.Tensor] = {}
         self.poisoned = False
@@ -563,7 +568,7 @@ class FusedHistoryTransport:
         header: int,
         *,
         reader: object,
-    ) -> tuple[torch.Tensor, torch.cuda.Event, int] | None:
+    ) -> tuple[torch.Tensor, Any, int] | None:
         """Start gathering ``window``'s rows of ``cache`` into the next
         epoch's slot for ``reader``, after the current stream's work so far.
 
@@ -586,7 +591,7 @@ class FusedHistoryTransport:
                 "the fused history all-gather refuses launches after a failed "
                 "launch or drain"
             )
-        if torch.cuda.is_current_stream_capturing():
+        if _device_module().is_current_stream_capturing():
             # Prefill graphs keep attention in eager segments and capture
             # without a prefix, so no captured forward reads prefix history.
             raise RuntimeError(
@@ -654,7 +659,7 @@ class FusedHistoryTransport:
         """``reader`` takes ``epoch``, which it launched, on the consumer
         stream and not under graph capture: a graph would replay reads of a
         slot that later epochs overwrite."""
-        if torch.cuda.is_current_stream_capturing():
+        if _device_module().is_current_stream_capturing():
             raise RuntimeError(
                 f"fused history epoch {epoch} taken under graph capture: a "
                 "capture begins with no fused window in flight"
@@ -701,7 +706,7 @@ class FusedHistoryTransport:
         return bool(self._open) and self._reader is reader
 
     def _check_stream(self, what: str) -> None:
-        stream = torch.cuda.current_stream(self.state.device)
+        stream = _device_module().current_stream(self.state.device)
         if self._stream is not None and stream != self._stream:
             raise RuntimeError(
                 f"fused history {what} on stream {stream}, not {self._stream}: "
@@ -877,7 +882,7 @@ class _LaunchedGather:
     or the fused transport's event that ends ``epoch``."""
 
     rows: torch.Tensor
-    work: CommWork | torch.cuda.Event
+    work: CommWork | Any
     epoch: int | None
 
 
@@ -1063,7 +1068,7 @@ class PrefixHistoryGather:
         generation = self._generation
         thread = threading.get_ident()
         device = windows[0].fetch_slots.device
-        stream = torch.cuda.current_stream(device)
+        stream = _device_module().current_stream(device)
         try:
             for index, window in enumerate(windows):
                 rows, epoch = self._take(pool, layer.layer_id, index)
@@ -1083,7 +1088,7 @@ class PrefixHistoryGather:
                         # is enqueued, the slot is free for epoch + 2.
                         self._transport.release(epoch, self)
                     yield keys
-                    # The raw stream handle, not torch.cuda.current_stream():
+                    # The raw stream handle, not _device_module().current_stream():
                     # this runs per loop on the host-bound prefill path.
                     if (
                         self._generation != generation
@@ -1093,7 +1098,7 @@ class PrefixHistoryGather:
                         or (
                             self._transport is not None
                             and self._transport.holds(self)
-                            and torch.cuda.is_current_stream_capturing()
+                            and _device_module().is_current_stream_capturing()
                         )
                     ):
                         raise RuntimeError(
@@ -1107,9 +1112,9 @@ class PrefixHistoryGather:
             # stream, which the cleanup waits on -- the waits would join the
             # capture or break it: this reader's next prepare, outside it,
             # drains instead.
-            capturing = torch.cuda.is_current_stream_capturing()
-            with torch.cuda.stream(stream):
-                capturing = capturing or torch.cuda.is_current_stream_capturing()
+            capturing = _device_module().is_current_stream_capturing()
+            with _device_module().stream(stream):
+                capturing = capturing or _device_module().is_current_stream_capturing()
             if (
                 self._generation != generation
                 or threading.get_ident() != thread
@@ -1117,7 +1122,7 @@ class PrefixHistoryGather:
             ):
                 raise
             try:
-                with torch.cuda.stream(stream):
+                with _device_module().stream(stream):
                     self._abandon()
             except Exception as failure:
                 if isinstance(stop, GeneratorExit):
