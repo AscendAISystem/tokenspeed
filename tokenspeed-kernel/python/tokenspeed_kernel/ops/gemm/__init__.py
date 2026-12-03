@@ -4689,7 +4689,6 @@ from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
     MXFP4_LINEAR_SIGNATURE,
 )
 
-
 # isort: on
 
 # ===-----------------------------------------------------------------------===#
@@ -4708,33 +4707,6 @@ def _npu_mxfp4_dequantize_to_bf16(
 ) -> torch.Tensor:
     """Expand packed MXFP4 ``[N, K/2]`` + UE8M0 ``[N, K/32]`` to BF16 ``[N, K]``."""
     return dequantize_mxfp4(weight, weight_scale).to(torch.bfloat16)
-
-
-def _npu_clipped_swiglu(
-    gate_up: torch.Tensor,
-    *,
-    interleaved: bool,
-    alpha: float,
-    limit: float | None,
-    beta: float,
-) -> torch.Tensor:
-    """GPT-OSS SwiGLU: ``g * sigmoid(alpha * g) * (u + beta)`` with clamping.
-
-    ``interleaved`` reads rows as ``[g0, u0, g1, u1, ...]`` (HF GPT-OSS
-    ``w13_input_layout="interleaved"``); otherwise the last dimension splits
-    into ``[gate | up]`` halves. With ``limit`` set, ``gate`` clamps from above
-    only and ``up`` on both sides, as the GPT-OSS checkpoint recipes do.
-    """
-    if interleaved:
-        gate, up = gate_up[..., 0::2], gate_up[..., 1::2]
-    else:
-        gate, up = gate_up.chunk(2, dim=-1)
-    gate = gate.float()
-    up = up.float()
-    if limit is not None:
-        gate = gate.clamp(max=limit)
-        up = up.clamp(-limit, limit)
-    return (gate * torch.sigmoid(alpha * gate) * (up + beta)).to(gate_up.dtype)
 
 
 def _npu_mxfp4_linear_projection(
@@ -4796,10 +4768,13 @@ def torch_npu_mxfp4_swiglu_linear(
     *,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``silu(alpha * gate) * (up + beta)`` of an MXFP4 gate/up projection.
+    """``silu(gate) * up`` of a stacked ``[gate; up]`` MXFP4 projection.
 
-    Dequantizes the packed weight and runs the NPU matmul, then applies the
-    GPT-OSS clipped SwiGLU on the interleaved ``[gate, up]`` rows.
+    Dequantizes the packed weight and runs the NPU matmul, then splits the
+    projection output into concatenated halves: rows ``[0, N/2)`` are the gate
+    and ``[N/2, N)`` the up projection. This is the family contract shared
+    with the Triton/AMD kernels. GPT-OSS's interleaved, clipped SwiGLU variant
+    lives in the composed MoE apply (``ops/moe/ascend.py``), not here.
     """
     n, k = weight.shape[0], weight.shape[1] * 2
     if x.ndim != 2 or x.shape[1] != k or x.dtype != torch.bfloat16:
@@ -4810,10 +4785,10 @@ def torch_npu_mxfp4_swiglu_linear(
     if x.shape[0] == 0:
         result = x.new_empty((0, n // 2), dtype=torch.bfloat16)
     else:
+        from tokenspeed_kernel.ops.activation import silu_and_mul
+
         gate_up = _npu_mxfp4_linear_projection(x, weight, weight_scale)
-        result = _npu_clipped_swiglu(
-            gate_up, interleaved=True, alpha=1.702, limit=7.0, beta=1.0
-        )
+        result = silu_and_mul(gate_up)
     if out is not None:
         out.copy_(result)
         return out

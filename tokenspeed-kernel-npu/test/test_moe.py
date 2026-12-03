@@ -29,6 +29,10 @@ from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel_npu.ops.moe import ascend_softmax_bias_topk
 
 
+def _noop_weight_loader(param, loaded_weight, *args, **kwargs) -> None:
+    del param, loaded_weight, args, kwargs
+
+
 class _Weights(torch.nn.Module):
     def __init__(self, num_experts: int, num_local_experts: int) -> None:
         super().__init__()
@@ -60,6 +64,26 @@ class _Weights(torch.nn.Module):
             * 0.005,
             requires_grad=False,
         )
+        # The processor wraps loaders for later HF reloads; these fixtures never
+        # reload, but the hook must exist for the shared code path.
+        self.w13_weight.weight_loader = _noop_weight_loader
+        self.w2_weight.weight_loader = _noop_weight_loader
+
+
+class _SwigluArg:
+    def __init__(self, alpha: float, limit: float) -> None:
+        self.alpha = alpha
+        self.limit = limit
+
+
+class _GeneralizedWeights(_Weights):
+    """GPT-OSS experts: interleaved gate/up rows, alpha/limit/beta SwiGLU."""
+
+    def __init__(self, num_experts: int, num_local_experts: int) -> None:
+        super().__init__(num_experts, num_local_experts)
+        self.w13_input_layout = "interleaved"
+        self.swiglu_arg = _SwigluArg(alpha=1.702, limit=7.0)
+        self.swiglu_beta = 1.0
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -84,6 +108,7 @@ def _plan(weights: _Weights, *, num_zero_experts: int = 0) -> dict:
         expert_id_repeats=num_zero_experts > 0,
         fast_math=False,
         combine_order="rank",
+        features=frozenset(),
         solution="torch_npu",
     )
     plan["num_zero_experts"] = num_zero_experts
@@ -143,6 +168,59 @@ def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
         actual.float() - expected.float()
     ) / torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
     assert relative_l2 <= 5e-3
+
+
+def _composed_plan(weights: _GeneralizedWeights) -> dict:
+    plan = moe_kernels.moe_plan(
+        "unquant",
+        input_dtype=torch.bfloat16,
+        activation="swiglu",
+        routing_mode="precomputed_topk",
+        a2a_backend="none",
+        ep_size=weights.ep_size,
+        ispp=weights.intermediate_size,
+        hidden=weights.hidden_size,
+        swiglu_form="generalized",
+        activation_clamped=True,
+        expert_id_repeats=False,
+        fast_math=False,
+        combine_order="rank",
+        features=frozenset(),
+        solution="torch_npu",
+    )
+    assert plan["apply_kernel_name"] == "ascend_bf16_composed_moe_apply"
+    moe_kernels.moe_process_weights(plan, weights)
+    return plan
+
+
+def _generalized_oracle(
+    weights: _GeneralizedWeights,
+    hidden: torch.Tensor,
+    route_weights: torch.Tensor,
+    route_ids: torch.Tensor,
+) -> torch.Tensor:
+    """GPT-OSS interleaved clipped SwiGLU applied per routed expert."""
+    alpha = weights.swiglu_arg.alpha
+    limit = weights.swiglu_arg.limit
+    beta = weights.swiglu_beta
+    w13 = weights.w13_weight.transpose(-1, -2)
+    w2 = weights.w2_weight.transpose(-1, -2)
+    output = torch.zeros_like(hidden, dtype=torch.float32)
+    for token in range(hidden.shape[0]):
+        for route in range(route_ids.shape[1]):
+            expert = int(route_ids[token, route])
+            if 0 <= expert < weights.num_local_experts:
+                gate_up = F.linear(hidden[token : token + 1], w13[expert])
+                gate = gate_up[..., 0::2].float().clamp(max=limit)
+                up = gate_up[..., 1::2].float().clamp(-limit, limit)
+                activated = (gate * torch.sigmoid(alpha * gate) * (up + beta)).to(
+                    hidden.dtype
+                )
+                expert_output = F.linear(activated, w2[expert])
+                output[token] += (
+                    expert_output[0].float() * route_weights[token, route].float()
+                )
+    return output.to(hidden.dtype)
 
 
 @pytest.mark.parametrize("tokens", [1, 2, 32])
@@ -333,3 +411,45 @@ def test_ascend_local_expert_npu_graph_replay(batch_size: int):
     torch.npu.synchronize()
     assert not torch.equal(first, output)
     _assert_close(output, expected)
+
+
+def test_npu_clipped_swiglu_matches_gpt_oss_formula():
+    torch.manual_seed(6500)
+    x = torch.randn(8, 64, device="npu:0", dtype=torch.bfloat16) * 4
+    alpha, limit, beta = 1.702, 7.0, 1.0
+
+    out = torch_npu.npu_clipped_swiglu(
+        x,
+        group_index=None,
+        dim=-1,
+        alpha=alpha,
+        limit=limit,
+        bias=beta,
+        interleaved=True,
+    )
+
+    gate = x[..., 0::2].float().clamp(max=limit)
+    up = x[..., 1::2].float().clamp(-limit, limit)
+    expected = (gate * torch.sigmoid(alpha * gate) * (up + beta)).to(x.dtype)
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+
+
+def test_ascend_composed_moe_keeps_gpt_oss_interleaved_swiglu():
+    torch.manual_seed(6550)
+    weights = _GeneralizedWeights(4, 4)
+    tokens, topk = 5, 4
+    hidden = torch.randn(
+        tokens, weights.hidden_size, device="npu:0", dtype=torch.bfloat16
+    )
+    route_weights = torch.rand(tokens, topk, device="npu:0", dtype=torch.float32)
+    route_ids = (
+        torch.arange(tokens * topk, device="npu:0", dtype=torch.int32)
+        .remainder(weights.num_experts)
+        .view(tokens, topk)
+    )
+
+    plan = _composed_plan(weights)
+    actual = _apply(plan, weights, hidden, route_weights, route_ids)
+    expected = _generalized_oracle(weights, hidden, route_weights, route_ids)
+
+    _assert_close(actual, expected)
