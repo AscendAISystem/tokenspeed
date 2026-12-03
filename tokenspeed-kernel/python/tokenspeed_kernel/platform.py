@@ -234,8 +234,16 @@ class PlatformInfo:
         return str(self.arch_version)
 
     def register_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
-        """Register host memory that GPU kernels will directly dereference."""
+        """Register host memory that GPU kernels will directly dereference.
+
+        NPU (Ascend) is a no-op: CANN kernels do not dereference arbitrary
+        host pointers directly (device kernels access host memory through
+        explicit H2D copies), so there is no cudart equivalent to run and
+        the host registration is left to the standard pinned-memory path.
+        """
         if tensor.device.type != "cpu" or tensor.numel() == 0:
+            return
+        if self.is_npu:
             return
         status = torch.cuda.cudart().cudaHostRegister(
             tensor.data_ptr(), tensor.numel() * tensor.element_size(), 0
@@ -246,6 +254,8 @@ class PlatformInfo:
     def unregister_host_tensor_for_gpu_access(self, tensor: torch.Tensor) -> None:
         """Release a host registration while its backing tensor is still alive."""
         if tensor.device.type != "cpu" or tensor.numel() == 0:
+            return
+        if self.is_npu:
             return
         status = torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
         if int(status) != 0:
