@@ -999,6 +999,10 @@ def try_output_fp8_quant_pack(
     enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return fused codes and scales, or None for unsupported inputs."""
+    if current_platform().is_npu:
+        # R-25: FP8 output quant-pack has no Ascend kernel; NPU keeps the bf16 path.
+        # Callers (e.g. Qwen3.5 output projection) apply the norm/gate and project in bf16.
+        return None
     if (
         _output_fp8_quant_pack_input_error(
             x, z, weight, head_dim=head_dim, sigmoid_gate=sigmoid_gate
