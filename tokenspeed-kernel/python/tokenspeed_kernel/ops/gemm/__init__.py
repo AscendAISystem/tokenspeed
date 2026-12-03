@@ -1444,6 +1444,39 @@ def _prepare_mxfp4_weight_layout(layout: str, weight: torch.Tensor) -> torch.Ten
     raise ValueError(f"unknown MXFP4 linear weight layout {layout!r}")
 
 
+def _dequantize_mxfp4_weight_npu(
+    weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Unpack checkpoint-order MXFP4 (E2M1x2 + UE8M0) to BF16 ``[N, K]``.
+
+    R-40 NPU fallback: no Ascend MXFP4 GEMM kernel exists (the candidate
+    ``npu_transpose_quant_batchmatmul`` is absent from the deployed torch_npu),
+    so the packed weight is dequantized once per forward and multiplied as
+    BF16. E2M1 nibble layout matches ``ops/gemm/_triton/mxfp4.py``: low nibble
+    is the earlier K element; one UE8M0 scale covers 32 K values.
+    """
+    n, k_half = weight.shape
+    k = k_half * 2
+    w = weight.to(torch.int32)
+    lo = w & 0xF
+    hi = (w >> 4) & 0xF
+    # [N, K/2, 2] interleaves each byte's low then high nibble -> [N, K].
+    nib = torch.stack((lo, hi), dim=-1).reshape(n, k)
+    sign = (nib >> 3) & 1
+    exp = (nib >> 1) & 3
+    mant = nib & 1
+    magnitude = torch.where(
+        exp == 0,
+        mant.to(torch.float32) * 0.5,
+        (1.0 + mant.to(torch.float32) * 0.5)
+        * torch.pow(2.0, (exp - 1).to(torch.float32)),
+    )
+    values = torch.where(sign == 1, -magnitude, magnitude)
+    scale = torch.pow(2.0, weight_scale.to(torch.float32) - 127.0)  # [N, K/32]
+    scale = scale.repeat_interleave(32, dim=-1)                    # [N, K]
+    return (values * scale).to(torch.bfloat16)
+
+
 def prepare_mxfp4_linear(
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
@@ -1467,6 +1500,14 @@ def prepare_mxfp4_linear(
     Returns:
         The prepared weight; ``weight`` itself when the layout is unchanged.
     """
+    if current_platform().is_npu:
+        # R-40: no Ascend MXFP4 GEMM kernel; keep checkpoint order and
+        # dequantize to BF16 inside ``_run_mxfp4_linear`` at forward time.
+        return Mxfp4LinearWeight(
+            weight=weight,
+            weight_scale=weight_scale,
+            layout=MXFP4_LINEAR_LINEAR_LAYOUT,
+        )
     n, k = weight.shape[0], weight.shape[1] * 2
     kernel = select_kernel(
         "gemm",
@@ -1494,6 +1535,20 @@ def _run_mxfp4_linear(
         raise ValueError(
             f"{mode} expects BF16 [M, {k}] activations, got {x.dtype} {tuple(x.shape)}"
         )
+    if current_platform().is_npu:
+        # R-40 NPU fallback: dequantize the packed MXFP4 weight to BF16 and
+        # run a dense BF16 matmul (plus SwiGLU for the fused mode). The MXFP4
+        # GEMM candidate (npu_transpose_quant_batchmatmul) is absent from the
+        # deployed torch_npu 2.9.0, so this bf16 path is the recorded degrade.
+        w_bf16 = _dequantize_mxfp4_weight_npu(weight.weight, weight.weight_scale)
+        output = torch.matmul(x, w_bf16.t())
+        if mode == "mxfp4_swiglu_linear":
+            gate, up = output.chunk(2, dim=-1)
+            output = torch.nn.functional.silu(gate) * up
+        if out is not None:
+            out.copy_(output)
+            return out
+        return output
     kernel = select_kernel(
         "gemm",
         mode,
