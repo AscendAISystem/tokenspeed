@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -510,6 +510,30 @@ def vocab_shard_embedding(
         added_end - added_start
     ) > weight.shape[0]:
         raise ValueError("vocabulary shard ranges exceed the weight's rows")
+    if current_platform().is_npu:
+        # NPU: torch-native gather with the same shard semantics as the fused
+        # CUDA kernel -- rows inside the shard's original/added ranges are
+        # gathered, every other id maps to a zero row. Summing every shard's
+        # output over the model-parallel group still yields the full embedding
+        # (R-22: torch.nn.functional.embedding 原生承接).
+        if indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("vocabulary shard gather requires integer IDs")
+        if weight.device != indices.device:
+            raise ValueError("vocabulary shard gather requires colocated tensors")
+        indices = indices.contiguous()
+        in_org = (indices >= org_start) & (indices < org_end)
+        in_added = (indices >= added_start) & (indices < added_end)
+        local = torch.where(
+            in_org,
+            indices - org_start,
+            torch.where(
+                in_added,
+                indices - added_start + (org_end - org_start) + num_org_padding,
+                torch.zeros_like(indices),
+            ),
+        )
+        gathered = torch.nn.functional.embedding(local.clamp(min=0), weight)
+        return gathered * (in_org | in_added).unsqueeze(-1).to(gathered.dtype)
     if (
         not indices.is_cuda
         or indices.dtype not in (torch.int32, torch.int64)
