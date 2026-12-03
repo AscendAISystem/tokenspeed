@@ -67,7 +67,7 @@ def ordered_fold_sum(parts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     GPU partials whose last axis is contiguous fold in one kernel with the
     same order and rounding.
     """
-    if parts.is_cuda and parts.stride(-1) == 1 and out.stride(-1) == 1:
+    if parts.device.type == "cuda" and parts.stride(-1) == 1 and out.stride(-1) == 1:
         from tokenspeed_kernel.ops.communication.triton import rank_ordered_fold
 
         width = out.shape[-1] if out.dim() else 1
@@ -758,7 +758,10 @@ class AutoBackend(CommBackend):
 
         state = create_ll_exchange_state(
             pg_manager.get_process_group("gloo", group),
-            torch.device("cuda", torch.cuda.current_device()),
+            torch.device(
+                torch.get_device_module().__name__.rsplit(".", 1)[-1],
+                torch.get_device_module().current_device(),
+            ),
             cap_bytes=cap_bytes,
             float_cap_bytes=float_cap_bytes,
             timeout_ns=timeout_ns,
@@ -882,8 +885,11 @@ class AutoBackend(CommBackend):
             return prepared.max_rows >= max_rows
         from tokenspeed_kernel.ops.communication.cuda import TokenSpeedA2ALamportState
 
-        device = torch.device("cuda", torch.cuda.current_device())
-        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        device_module = torch.get_device_module()
+        device = torch.device(
+            device_module.__name__.rsplit(".", 1)[-1], device_module.current_device()
+        )
+        sms = device_module.get_device_properties(device).multi_processor_count
         self._shard_exchanges[(group, channels)] = TokenSpeedA2ALamportState(
             pg_manager.get_device_process_group(group),
             max_rows,

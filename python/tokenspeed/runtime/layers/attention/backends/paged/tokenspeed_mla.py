@@ -261,7 +261,7 @@ class CuteDSLMLABackend(PagedMLABackend):
         # The model's unit-scale FP8 path quantizes Q/K/V for prefill;
         # BF16 cache keeps the model's BF16 Q/K/V throughout.
         d_qk = self.qk_nope_head_dim + self.qk_rope_head_dim
-        with torch.cuda.device(config.device):
+        with torch.get_device_module(config.device.type).device(config.device):
             warmup_compile_prefill(
                 q_dtype=self.data_type,
                 d_qk=d_qk,

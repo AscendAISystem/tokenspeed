@@ -24,6 +24,7 @@
 
 
 from contextlib import contextmanager
+from typing import Any
 
 # ===================== import region =====================
 import torch
@@ -134,16 +135,17 @@ class PyNcclCommunicator:
         # nccl communicator and stream will use this device
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
-        with torch.cuda.device(device):
+        device_module = torch.get_device_module(device.type)
+        with device_module.device(device):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
             )
-            self.stream: torch.cuda.Stream | None = None
+            self.stream: Any | None = None
 
             # A small all_reduce for warmup.
             data = torch.zeros(1, device=device)
             self.all_reduce(data)
-            torch.cuda.current_stream(device).synchronize()
+            device_module.current_stream(device).synchronize()
             del data
 
         # by default it is disabled, e.g. in profiling models and prefill phase.
@@ -158,12 +160,14 @@ class PyNcclCommunicator:
                 f"but the input tensor is on {tensor.device}"
             )
 
-    def _resolve_stream(self, stream: torch.cuda.Stream | None) -> torch.cuda.Stream:
+    def _resolve_stream(self, stream: Any | None) -> Any:
         """Prefer the explicit stream, then the context stream, then the current stream."""
         if stream is None:
             stream = self.stream
         if stream is None:
-            stream = torch.cuda.current_stream(self.device)
+            stream = torch.get_device_module(self.device.type).current_stream(
+                self.device
+            )
         return stream
 
     def all_reduce(
@@ -281,7 +285,7 @@ class PyNcclCommunicator:
 
     @contextmanager
     def change_state(
-        self, enable: bool | None = None, stream: torch.cuda.Stream | None = None
+        self, enable: bool | None = None, stream: Any | None = None
     ):
         """
         A context manager to change the state of the communicator.

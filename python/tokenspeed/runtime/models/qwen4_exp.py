@@ -126,7 +126,7 @@ class _Qwen4ExpRMSNormGated(nn.Module):
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """Normalize each head (``weight``'s width) of ``x``'s rows on its own."""
         head_dim = self.weight.shape[0]
-        if x.is_cuda:
+        if x.device.type == "cuda":
             return rmsnorm_fn(
                 x,
                 self.weight,
@@ -406,7 +406,7 @@ class Qwen4ExpAttentionDecoderLayer(
         return (
             self.indexer is not None
             and self.qsa_fork.aux_stream is not None
-            and hidden_states.is_cuda
+            and hidden_states.device.type == "cuda"
             and hidden_states.dtype == torch.bfloat16
             and 1 <= ctx.bs <= max_bs
             and hidden_states.shape[0] == ctx.bs * 4

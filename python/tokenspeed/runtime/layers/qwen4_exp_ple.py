@@ -539,7 +539,7 @@ class Qwen4ExpPLELayer(nn.Module):
     ) -> None:
         """Store one row per page id, skipping null pages."""
 
-        if not field.is_cuda:
+        if field.device.type != "cuda":
             valid = page_ids > 0
             safe_pages = page_ids.to(torch.long).clamp_min(0)
             stored_values = torch.where(
@@ -706,14 +706,14 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         state_len = self.conv_state_len
         if total == 0 and not (
-            values.is_cuda and state_len and windows_out is not None
+            values.device.type == "cuda" and state_len and windows_out is not None
         ):
             return (
                 values,
                 initial.clone(),
                 initial.new_empty((0, *initial.shape[1:])),
             )
-        if values.is_cuda and state_len:
+        if values.device.type == "cuda" and state_len:
             return self._conv_sequences_cuda(
                 values,
                 initial,
@@ -939,7 +939,7 @@ class Qwen4ExpPLELayer(nn.Module):
             load_tracker.wait_for_layer(self.layer_id)
         context_field = pool.arena.field(self.context_field_id)
         conv_field = pool.arena.field(qwen4_exp_ple_conv_field(self.layer_id))
-        if input_ids.is_cuda:
+        if input_ids.device.type == "cuda":
             initial_context, initial_conv = ple_page_gather_pair(
                 context_field,
                 conv_field,
@@ -990,7 +990,7 @@ class Qwen4ExpPLELayer(nn.Module):
         final_context = context_tail = None
         if plan is None:
             ids = input_ids.new_empty((0, embedding.ngram_heads), dtype=torch.int64)
-        elif plan.flat_ids.is_cuda:
+        elif plan.flat_ids.device.type == "cuda":
             req, col, lengths_t, starts, _, _, _ = plan.index
             ids, _ = embedding._ngram_ids_flat_cuda(
                 plan.flat_ids,
@@ -1142,7 +1142,7 @@ class Qwen4ExpPLELayer(nn.Module):
         scratch_stride = plan.scratch_stride
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
-        if key.is_cuda:
+        if key.device.type == "cuda":
             gated, normalized = self._gate_and_norm_cuda(key, hidden_states, value)
         else:
             gated, normalized = self._gate_and_norm_torch(key, hidden_states, value)
@@ -1157,7 +1157,7 @@ class Qwen4ExpPLELayer(nn.Module):
             windows_block_rows=scratch_stride,
         )
 
-        if verify and not flat_ids.is_cuda:
+        if verify and not flat_ids.device.type == "cuda":
             # The fallback has no fused producers, so it fills the same rollback
             # layout after computing the packed state windows.
             context_scratch[::scratch_stride] = initial_context

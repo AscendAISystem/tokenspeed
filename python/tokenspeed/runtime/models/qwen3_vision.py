@@ -320,8 +320,12 @@ class Qwen3VLMoeVisionModel(nn.Module):
 
         workspace_buffer = None
         if self.mm_attention_backend == "flashinfer_cudnn":
-            if torch.cuda.is_available():
-                ws_device = torch.device("cuda", torch.cuda.current_device())
+            device_module = torch.get_device_module()
+            if device_module.is_available():
+                ws_device = torch.device(
+                    device_module.__name__.rsplit(".", 1)[-1],
+                    device_module.current_device(),
+                )
             else:
                 ws_device = self.device
             workspace_buffer = torch.empty(
