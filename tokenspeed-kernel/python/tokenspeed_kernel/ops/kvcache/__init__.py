@@ -21,6 +21,67 @@
 """KV cache kernel entry points."""
 
 import torch
+from tokenspeed_kernel.platform import current_platform
+
+
+def _npu_scatter_pa_kv_cache(
+    k_src: torch.Tensor,
+    v_src: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    loc: torch.Tensor,
+) -> None:
+    """Torch-native paged KV-cache scatter, the Ascend fallback.
+
+    Semantically equivalent to :func:`store_kv_cache`: every source row lands
+    at its destination slot (a page offset in the ``[pages, rows, heads, dim]``
+    layout). The fused ``torch_npu.npu_scatter_pa_kv_cache`` rejects this
+    cache geometry on 910B3/CANN 9.0.0 (aclnn error 561002), so the write is
+    expressed with torch indexing, which Ascend executes natively.
+    """
+    rows = k_src.shape[0]
+    head_geom = k_dst.shape[-2:]
+    if k_src.ndim == 2:
+        ks = k_src.reshape(rows, *head_geom)
+        vs = v_src.reshape(rows, *head_geom)
+    else:
+        ks, vs = k_src, v_src
+    if k_dst.ndim == 4:
+        page_size = k_dst.shape[1]
+        pages = loc // page_size
+        offsets = loc % page_size
+        k_dst[pages, offsets] = ks
+        v_dst[pages, offsets] = vs
+    else:
+        k_dst[loc] = ks
+        v_dst[loc] = vs
+
+
+def scatter_pa_kv_cache(
+    k_src: torch.Tensor,
+    v_src: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    loc: torch.Tensor,
+    enable_pdl: bool | None = None,
+) -> None:
+    """Fused per-token KV-cache scatter with platform dispatch.
+
+    ``k_dst``/``v_dst`` are ``[slots, heads, dim]`` rows or ``[pages, rows,
+    heads, dim]`` pages; ``loc`` indexes token slots as in
+    :func:`store_kv_cache`. Ascend NPU routes through the torch-native scatter
+    (the fused torch_npu paged kernel is unavailable for this geometry), every
+    other platform keeps the portable Triton store.
+    """
+    n_tokens = k_src.shape[0]
+    if n_tokens == 0:
+        return
+    if current_platform().is_npu:
+        _npu_scatter_pa_kv_cache(k_src, v_src, k_dst, v_dst, loc)
+        return
+    from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
+
+    store_kv_cache(k_src, v_src, k_dst, v_dst, loc, enable_pdl=enable_pdl)
 
 
 def zero_byte_ranges(

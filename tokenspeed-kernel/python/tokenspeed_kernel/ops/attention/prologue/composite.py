@@ -46,11 +46,11 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
 from tokenspeed_kernel.ops.kvcache._triton.mxfp8_latent import store_mxfp8_latent
 from tokenspeed_kernel.ops.kvcache.per_token_head import store_latent_per_token_head
+from tokenspeed_kernel.ops.kvcache import scatter_pa_kv_cache
 from tokenspeed_kernel.ops.kvcache.triton import (
     fused_fp8_set_kv_buffer,
     quantize_store_kv_mxfp8,
     set_mla_kv_buffer_triton,
-    store_kv_cache,
 )
 from tokenspeed_kernel.ops.layernorm import qk_rmsnorm
 from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
@@ -95,7 +95,7 @@ def _write_kv(
     k = k[:rows].view(rows, *cache.k_cache.shape[-2:])
     v = v[:rows].view(rows, *cache.v_cache.shape[-2:])
     if cache.format is KVCacheFormat.NATIVE:
-        store_kv_cache(
+        scatter_pa_kv_cache(
             k, v, cache.k_cache, cache.v_cache, cache.slots, enable_pdl=enable_pdl
         )
     elif cache.format is KVCacheFormat.FP8:
