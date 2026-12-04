@@ -1034,7 +1034,7 @@ During validation, upgrading Transformers from 4.51.0 to 5.12.0 also changed
 `huggingface-hub` from 0.36.2 to 1.28.0, `tokenizers` from 0.21.4 to 0.22.2,
 and `hf-xet` from 1.5.1 to 1.6.0. It newly installed `typer==0.27.1`,
 `shellingham==1.5.4`, and `annotated-doc==0.0.5`. The setup also newly installs
-`apache-tvm-ffi==0.1.13` and editable `tokenspeed-kernel-npu==0.1.0`. These are
+`apache-tvm-ffi==0.1.13.post3` and editable `tokenspeed-kernel-npu==0.1.0`. These are
 all Python-environment mutations made during this validation. Use matching
 PyTorch and `torch_npu` builds. From the repository root, install the Ascend
 dependencies, source CANN, and expose the three source packages:
@@ -1664,23 +1664,22 @@ From the repository root, install the Ascend dependencies, source CANN, and
 expose the source packages:
 
 ```bash
+TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 \
+TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 \
 test/ci_system/install_triton_ascend.sh
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ```
 
+Set `TOKENSPEED_CANN_ROOT` on the install command as well as when sourcing the
+environment: the script defaults to `/usr/local/Ascend/cann-9.0.0`, so omitting
+it builds against the wrong CANN tree.
+
 Set `TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT=1` to cache the BF16 MXFP4 weight
 expansion on NPU memory; it is off by default, and the 20B model expands to
 roughly 40 GB per device, so enable it only for TP/EP-sharded runs or small
 weights.
-
-The install script defaults to Triton-Ascend 3.2.1; the GPT-OSS-20B validation
-used 3.2.2, so request it explicitly when needed:
-
-```bash
-TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 test/ci_system/install_triton_ascend.sh
-```
 
 The script builds `tokenspeed-engine` from this checkout in editable mode. Do
 not substitute the PyPI `tokenspeed-engine 0.1.1` package: it lacks
@@ -1749,6 +1748,32 @@ python -m tokenspeed.cli serve openai/gpt-oss-20b \
   --sampling-backend greedy \
   --tensor-parallel-size 2 \
   --ep-size 2 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+EP8 was validated on eight 910B3 NPUs. The model has 32 experts, so each rank
+owns four:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 8 \
+  --ep-size 8 \
+  --moe-tp-size 1 \
   --disable-pdl \
   --disable-prefill-graph \
   --max-model-len 4096 \

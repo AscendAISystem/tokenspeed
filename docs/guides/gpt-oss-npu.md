@@ -40,8 +40,14 @@ from this checkout in editable mode. It defaults to Triton-Ascend 3.2.1; the
 GPT-OSS-20B validation used 3.2.2, so request it explicitly when needed:
 
 ```bash
-TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 test/ci_system/install_triton_ascend.sh
+TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 \
+TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 \
+test/ci_system/install_triton_ascend.sh
 ```
+
+Set `TOKENSPEED_CANN_ROOT` here as well as when sourcing the environment: the
+script defaults to `/usr/local/Ascend/cann-9.0.0`, so omitting it builds the
+Ascend dependencies against the wrong CANN tree.
 
 Do not substitute the PyPI `tokenspeed-engine 0.1.1` package: it lacks
 `SharedL2Config`, which the current runtime imports.
@@ -56,6 +62,11 @@ export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspe
 
 - `ASCEND_RT_VISIBLE_DEVICES` selects which physical NPUs TokenSpeed sees.
 - Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the default path.
+- `TOKENSPEED_NPU_GRAPH_STRICT=1` makes the runtime fail instead of warn when
+  an ACL graph is replayed without dispatch records, so a v2 attention graph
+  (sink / sliding window) cannot silently reuse the capture-time KV length.
+  Leave it unset to keep the warning and the v1 `actual_seq_lengths_kv`
+  fallback.
 - `TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT` opts into caching the BF16
   dequantization of MXFP4 weights on NPU device memory. It is off by default;
   set it to `1` to reuse the expansion across calls while the source weight
@@ -93,6 +104,34 @@ For TP2, expose two NPUs and add
 `--tensor-parallel-size 2 --dense-tp-size 2 --moe-tp-size 2`. For EP2, use
 `--tensor-parallel-size 2 --ep-size 2` instead.
 
+EP8 runs on all eight NPUs and was validated on 910B3:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 8 \
+  --ep-size 8 \
+  --moe-tp-size 1 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+GPT-OSS-20B has 32 experts, so EP8 keeps four experts per rank. Keep
+`--moe-tp-size 1`; the expert split comes from `--ep-size`.
+
 `--all2all-backend deepep` is unavailable on NPU: DeepEP depends on the
 NVSHMEM transport and has no NPU implementation. TokenSpeed rewrites the
 requested backend to the backend-neutral HCCL path (`a2a_backend` becomes
@@ -114,6 +153,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Known limitations
 
+- 910B3 has no native MXFP4 compute. `--quantization mxfp4` loads the
+  checkpoint and dequantizes the weights to BF16, so results stay numerically
+  equivalent while throughput is lower than native MXFP4 hardware. See
+  [Recipes: GPT-OSS-20B on Ascend NPU](../recipes/models.md#gpt-oss-20b-on-ascend-npu)
+  for the full note.
 - FP8 KV cache is not supported. `--kv-cache-dtype fp8` fails in
   `fused_fp8_set_kv_buffer` with a BiSheng/LLVM compile error
   (`unsupported datatype for arith::TruncFOp to hfusion`); keep

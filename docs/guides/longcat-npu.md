@@ -173,9 +173,9 @@ server starts and two chat completions return `200`.
   supported`, even with `--trust-remote-code`.** The installed `tokenspeed`
   dist-info is stale or came from an older copy, so it carries no
   `tokenspeed.plugins` entry point and the in-tree `longcat_ngram` plugin is
-  never registered. Refresh the metadata with
-  `pip install -e <repo>/tokenspeed/python --no-deps`, then start the server
-  again. Keep the install in sync with the current repo.
+  never registered. From the repository root, refresh the metadata with
+  `pip install -e python --no-deps`, then start the server again. Keep the
+  install in sync with the current repo.
 
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.0.0/set_env.sh`), `ASCEND_RT_VISIBLE_DEVICES`
