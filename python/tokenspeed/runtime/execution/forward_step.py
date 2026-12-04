@@ -90,6 +90,12 @@ logger = get_colorful_logger(__name__)
 _is_capture_mode = False
 _is_cuda_graph_phase = False
 
+# Set once when an ACL decode graph has no dispatch records to patch. The v1
+# fallback below is kept, but this warning makes a graph that silently reuses
+# capture-time KV lengths visible instead of hiding it behind a plausible run.
+_NPU_GRAPH_EMPTY_RECORDS_WARNED = False
+_NPU_GRAPH_STRICT_ENV = "TOKENSPEED_NPU_GRAPH_STRICT"
+
 
 def get_is_capture_mode() -> bool:
     return _is_capture_mode
@@ -830,9 +836,32 @@ class ForwardStepRunner:
           ``actual_seq_lengths_kv`` update.
         """
         seq_cpu = seq_lens.to("cpu").tolist()
+        global _NPU_GRAPH_EMPTY_RECORDS_WARNED
         dispatch_mode = getattr(graph, "graph_dispatch_mode", None)
         records = getattr(dispatch_mode, "graph_dispatch_records", None)
         if not records:
+            # An empty record list means the captured dispatch could not be
+            # matched, so only the historical v1 payload can be replayed.
+            # A v2 graph (attention sink / sliding window) would then keep the
+            # lengths baked in at capture time on every replay. Warn once by
+            # default; an operator can make the same condition fail closed.
+            if os.environ.get(_NPU_GRAPH_STRICT_ENV) == "1":
+                raise RuntimeError(
+                    "ACL graph dispatch records are empty, so per-step KV "
+                    "lengths cannot be patched for a v2 attention graph "
+                    "(sink/sliding window may reuse the capture-time KV "
+                    f"length). Unset {_NPU_GRAPH_STRICT_ENV}=1 to fall back "
+                    "to the v1 actual_seq_lengths_kv update."
+                )
+            if not _NPU_GRAPH_EMPTY_RECORDS_WARNED:
+                _NPU_GRAPH_EMPTY_RECORDS_WARNED = True
+                logger.warning(
+                    "ACL graph dispatch records are empty; falling back to the "
+                    "v1 actual_seq_lengths_kv update. A v2 attention graph "
+                    "(sink/sliding window) may use the KV length from capture "
+                    f"time on every replay. Set {_NPU_GRAPH_STRICT_ENV}=1 to "
+                    "raise instead."
+                )
             return [{"actual_seq_lengths_kv": seq_cpu}]
         updates: list[dict] = []
         for record in records:

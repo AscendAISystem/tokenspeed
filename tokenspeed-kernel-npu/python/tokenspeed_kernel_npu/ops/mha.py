@@ -29,6 +29,11 @@ import torch_npu
 
 _CAUSAL_MASKS: dict[torch.device, torch.Tensor] = {}
 _BAND_MASKS: dict[tuple[torch.device, int], torch.Tensor] = {}
+# FIA v2 sparse-mode masks are the fixed 2048x2048 upper-left band the Ascend
+# kernel reads. A window wider than the mask cannot be represented by it, and
+# a larger mask is not a safe substitute without confirming the kernel's
+# layout contract, so reject instead of indexing past the rows.
+_BAND_MASK_SIZE = 2048
 
 # Known Ascend MHA limits. FIA v2 learnable_sink is the attention sinks
 # carrier: it only accepts a per-query-head BF16 scalar, TND-family layouts,
@@ -58,13 +63,22 @@ def _causal_mask(device: torch.device) -> torch.Tensor:
 
 def _band_mask(device: torch.device, window_size: int) -> torch.Tensor:
     """Causal band mask keeping only the last ``window_size`` keys of a row."""
+    if window_size > _BAND_MASK_SIZE:
+        raise NotImplementedError(
+            "Ascend MHA sliding window needs the FIA v2 band mask, whose fixed "
+            f"size is {_BAND_MASK_SIZE}; got window_size={window_size}. A "
+            "window wider than the mask cannot be represented without leaving "
+            "the kernel's 2048x2048 sparse-mode layout."
+        )
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
     key = (device, window_size)
     mask = _BAND_MASKS.get(key)
     if mask is None:
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Initialize the Ascend band mask before capture")
-        rows = torch.arange(2048, device=device).unsqueeze(1)
-        cols = torch.arange(2048, device=device).unsqueeze(0)
+        rows = torch.arange(_BAND_MASK_SIZE, device=device).unsqueeze(1)
+        cols = torch.arange(_BAND_MASK_SIZE, device=device).unsqueeze(0)
         distance = rows - cols
         keep = (distance >= 0) & (distance < window_size)
         mask = ~keep

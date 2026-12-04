@@ -600,7 +600,9 @@ class MHAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
-        self._validate_npu_layer_limits(layer, kwargs.get("sinks"))
+        self._validate_npu_layer_limits(
+            layer, kwargs.get("sinks"), return_lse=kwargs.get("return_lse", False)
+        )
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         metadata = self.forward_decode_metadata
@@ -810,7 +812,9 @@ class MHAAttnBackend(PagedAttentionBackend):
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
         assert k is not None and v is not None
-        self._validate_npu_layer_limits(layer, kwargs.get("sinks"))
+        self._validate_npu_layer_limits(
+            layer, kwargs.get("sinks"), return_lse=kwargs.get("return_lse", False)
+        )
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
