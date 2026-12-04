@@ -278,7 +278,9 @@ def causal_conv1d_update(
 
     if output_state_indices is not None:
         # Scatter the post-consumption window to output_state_indices rows;
-        # -1 rows write their current state back (no-op).
+        # -1 rows write their current state back (no-op). The conv input may
+        # arrive fp32 while the state pool is bf16: cast the writeback to the
+        # pool dtype (aclnnInplaceIndexCopy demands matching dtypes).
         for t in range(seqlen):
             for b in range(batch):
                 idx = output_state_indices[b, t].long()
@@ -286,7 +288,7 @@ def causal_conv1d_update(
                 target = torch.where(valid, idx, torch.zeros_like(idx))
                 window = x_ext[b, :, t + 1 : t + 1 + state_len]
                 current = conv_state.index_select(0, target.view(1))[0]
-                writeback = torch.where(valid, window, current)
+                writeback = torch.where(valid, window, current).to(conv_state.dtype)
                 conv_state.index_copy_(0, target.view(1), writeback.unsqueeze(0))
     else:
         # In-place roll: new state = last state_len tokens of concat(state, x);
@@ -297,10 +299,10 @@ def causal_conv1d_update(
                 row_valid.view(batch, 1, 1),
                 new_state,
                 conv_state.index_select(0, read_safe),
-            )
+            ).to(conv_state.dtype)
             conv_state.index_copy_(0, read_safe, new_state)
         else:
-            conv_state[:batch].copy_(new_state)
+            conv_state[:batch].copy_(new_state.to(conv_state.dtype))
     if unsqueeze:
         return out.squeeze(-1)
     return out

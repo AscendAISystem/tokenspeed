@@ -192,6 +192,7 @@ def _mha_decode_fallback(
     page_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
     softmax_scale: float | None,
+    max_seqlen_q: int = 1,
 ) -> torch.Tensor:
     """Graph-capturable decode through manual grouped attention.
 
@@ -200,8 +201,19 @@ def _mha_decode_fallback(
     fallback is plain matmul + masked softmax. Every input read is a device
     tensor, so a replayed graph sees the refreshed page table and sequence
     lengths in place rather than the values captured.
+
+    ``max_seqlen_q`` > 1 is a compact speculative decode: ``q`` packs
+    ``q_len`` uniformly spaced rows per request and row ``r`` attends the
+    causal keys ``[0, seq_len - q_len + 1 + r)`` (the committed prefix plus
+    the draft rows up to itself), matching the portable decode kernel's
+    ``row_end = max(seq_len - (q_len - 1 - q_pos), 0)``.
     """
-    batch_size, num_q_heads, head_dim = q.shape
+    total_rows, num_q_heads, head_dim = q.shape
+    batch_size = cache_seqlens.shape[0]
+    q_len = max_seqlen_q
+    assert total_rows == batch_size * q_len, (
+        f"decode q rows {total_rows} != batch {batch_size} * q_len {q_len}"
+    )
     block_size = k_cache.shape[1]
     num_kv_heads = k_cache.shape[2]
     max_keys = page_table.shape[1] * block_size
@@ -215,23 +227,25 @@ def _mha_decode_fallback(
     k_dense = k_cache.flatten(0, 1)[rows.long()].transpose(1, 2)
     v_dense = v_cache.flatten(0, 1)[rows.long()].transpose(1, 2)
 
-    # One query row per request; split the q heads into their KV group so the
-    # grouped matmul never materialises [batch, max_keys, num_q_heads, dim].
+    # Split the q heads into their KV group so the grouped matmul never
+    # materialises [batch, max_keys, num_q_heads, dim]. k_dense/v_dense are
+    # already [B, KV, max_keys, D].
     group_size = num_q_heads // num_kv_heads
-    q_g = q.reshape(batch_size, num_kv_heads, group_size, 1, head_dim)
-    k_g = k_dense.unsqueeze(2)
-    v_g = v_dense.unsqueeze(2)
-    scores = torch.matmul(q_g, k_g.transpose(-1, -2)) * scale
+    q_g = q.reshape(batch_size, q_len, num_kv_heads, group_size, head_dim)
+    scores = torch.einsum("bqkgd,bkmd->bqkgm", q_g, k_dense) * scale
+    # Row r of a request sees seq_len - q_len + 1 + r causal keys.
+    row_off = torch.arange(q_len, device=cache_seqlens.device)
+    limit = cache_seqlens[:, None] - (q_len - 1) + row_off[None, :]  # [B, q_len]
     valid = (
-        torch.arange(max_keys, device=cache_seqlens.device)[None, :]
-        < cache_seqlens[:, None]
+        torch.arange(max_keys, device=cache_seqlens.device)[None, None, :]
+        < limit[:, :, None]
     )
     scores = scores.masked_fill(
-        ~valid[:, None, None, None, :], torch.finfo(scores.dtype).min
+        ~valid[:, :, None, None, :], torch.finfo(scores.dtype).min
     )
     probs = torch.softmax(scores, dim=-1)
-    out = torch.matmul(probs, v_g)
-    return out.squeeze(-2).reshape(batch_size, num_q_heads, head_dim)
+    out = torch.einsum("bqkgm,bkmd->bqkgd", probs, v_dense)
+    return out.reshape(total_rows, num_q_heads, head_dim)
 
 
 def mha_prefill(
@@ -361,13 +375,20 @@ def mha_decode_with_kvcache(
         sinks=sinks,
         return_lse=return_lse,
     )
-    if max_seqlen_q != 1:
-        raise NotImplementedError("Ascend MHA decode supports one query per request")
     if q_scale is not None or k_scale is not None or v_scale is not None:
         raise NotImplementedError("Ascend MHA does not support scaled FP8 cache")
-    if q.shape[-1] not in _FIA_HEAD_DIMS:
+    if max_seqlen_q != 1 or q.shape[-1] not in _FIA_HEAD_DIMS:
+        # Compact speculative decode (q_len > 1) or a head dim FIA rejects
+        # (256): the manual grouped fallback applies the causal per-row mask
+        # and is graph-capturable.
         return _mha_decode_fallback(
-            q, k_cache, v_cache, page_table, cache_seqlens, softmax_scale
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            cache_seqlens,
+            softmax_scale,
+            max_seqlen_q=max_seqlen_q,
         ).reshape_as(q)
 
     del max_seqlen_k, enable_pdl
