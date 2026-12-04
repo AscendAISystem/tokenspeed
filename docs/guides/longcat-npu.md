@@ -115,6 +115,25 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
+### Low-host-memory / constrained 8-card profile
+
+On a host that cannot reserve the default pinned memory, keep the command
+above and override these flags:
+
+```bash
+  --retraction-snapshot-ratio 0 \
+  --max-model-len 4096 \
+  --max-num-seqs 2 \
+  --max-total-tokens 8192 \
+  --cudagraph-capture-sizes 8 4 2 1 \
+  --gpu-memory-utilization 0.85
+```
+
+`--retraction-snapshot-ratio 0` together with `--disable-kvstore` keeps the
+retraction snapshot empty, so `host_bytes` stays at `0` and the per-rank
+~46.4 GB pinned reservation never happens. Validated: the 8-card TP8/EP8
+server starts and two chat completions return `200`.
+
 ## Troubleshooting
 
 - **torchrun fails to resolve the hostname.** Distributed launches need the
@@ -146,6 +165,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   checkout change. Re-run `test/ci_system/install_triton_ascend.sh` (it
   reinstalls the package in editable mode and recompiles the kernels), then
   re-source `set_env.sh` and restart the server.
+
+- **`ValueError: Model architectures ['LongcatFlashNgramForCausalLM'] are not
+  supported`, even with `--trust-remote-code`.** The installed `tokenspeed`
+  dist-info is stale or came from an older copy, so it carries no
+  `tokenspeed.plugins` entry point and the in-tree `longcat_ngram` plugin is
+  never registered. Refresh the metadata with
+  `pip install -e <repo>/tokenspeed/python --no-deps`, then start the server
+  again. Keep the install in sync with the current repo.
 
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.0.0/set_env.sh`), `ASCEND_RT_VISIBLE_DEVICES`
