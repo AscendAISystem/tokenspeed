@@ -90,12 +90,38 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tokenspeed_kernel.platform import current_platform
+
 from tokenspeed.runtime.distributed.comm_ops import all_reduce
 from tokenspeed.runtime.models.longcat_flash import (
     LongcatFlashForCausalLM,
     _RuntimeLongcatModel,
 )
 from tokenspeed.runtime.plugins.registry import register_model
+from tokenspeed.runtime.utils import get_colorful_logger
+
+_ngram_logger = get_colorful_logger(__name__)
+_ngram_platform = current_platform()
+_NGRAM_A2_WORKAROUND_WARNED = False
+
+
+def _warn_a2_staging_workaround_unverified(site: str) -> None:
+    """Warn once that the A2 staging workaround runs on another generation.
+
+    Device staging exists because A2 (910B3) rejects the host<->device memcpy
+    the host-table lookup performs inside a captured graph. Newer generations
+    keep the same staging path until separately validated; the warning makes
+    that assumption explicit rather than silent.
+    """
+    global _NGRAM_A2_WORKAROUND_WARNED
+    if _NGRAM_A2_WORKAROUND_WARNED:
+        return
+    _NGRAM_A2_WORKAROUND_WARNED = True
+    _ngram_logger.warning(
+        f"LongCat ngram A2 staging workaround ({site}) is not validated on "
+        f"Ascend generation {_ngram_platform.generation!r}; keeping the "
+        "staging path. Re-validate host-table staging on the target generation."
+    )
 
 
 def _ensure_ngram_config(config) -> None:
@@ -231,6 +257,8 @@ class NgramEmbedding(nn.Module):
         """
         if self.staging is not None:
             return
+        if _ngram_platform.is_npu and not _ngram_platform.is_ascend_a2:
+            _warn_a2_staging_workaround_unverified("device staging allocation")
         device = self.post_projs[0].weight.device
         num_embedders = self.k * (self.n - 1)
         self.staging = torch.empty(
