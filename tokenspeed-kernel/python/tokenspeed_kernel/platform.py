@@ -166,6 +166,11 @@ class PlatformInfo:
     # NUMA-local CPU IDs per logical device. Empty means unavailable.
     numa_cpu_affinity: tuple[tuple[int, ...], ...] = ()
 
+    # Ascend generational tag ("a2"/"a3"/"a5"/"unknown"). Derived from the
+    # device name because arch_version is not reliable across Ascend
+    # generations yet. Defaults to "unknown" on non-Ascend platforms.
+    generation: str = "unknown"
+
     @classmethod
     def detect(cls) -> PlatformInfo:
         """Detect platform from current environment."""
@@ -195,6 +200,18 @@ class PlatformInfo:
     @property
     def is_npu(self) -> bool:
         return self.vendor == "ascend"
+
+    @property
+    def is_ascend_a2(self) -> bool:
+        return self.is_npu and self.generation == "a2"
+
+    @property
+    def is_ascend_a3(self) -> bool:
+        return self.is_npu and self.generation == "a3"
+
+    @property
+    def is_ascend_a5(self) -> bool:
+        return self.is_npu and self.generation == "a5"
 
     @property
     def is_cdna4(self) -> bool:
@@ -509,11 +526,45 @@ def _detect_platform() -> PlatformInfo:
     )
 
 
+def _ascend_generation(name: str) -> str:
+    """Map an Ascend device name to its generational tag.
+
+    Ascend products follow the pattern Ascend<chip><variant>, so the prefix
+    identifies the generation. Anything unrecognized stays "unknown" instead
+    of silently assuming an A2-era device.
+    """
+    if name.startswith("Ascend910B"):
+        return "a2"
+    if name.startswith("Ascend910C"):
+        return "a3"
+    if name.startswith("Ascend910D"):
+        return "a5"
+    return "unknown"
+
+
 def _detect_npu_platform() -> PlatformInfo:
     """Detect an Ascend platform exposed through torch-npu."""
     props = torch.npu.get_device_properties(torch.npu.current_device())
+    generation = _ascend_generation(props.name)
+    if generation == "unknown":
+        logger.warning(
+            "Ascend device %r has an unrecognized generation; A2-specific "
+            "compatibility paths may not apply. Treating as generation=%r.",
+            props.name,
+            generation,
+        )
+    elif generation != "a2":
+        logger.warning(
+            "Ascend generation %r (device %r) is not covered by the validated "
+            "A2 test set; A2-specific compatibility paths may not apply.",
+            generation,
+            props.name,
+        )
     return PlatformInfo(
         vendor="ascend",
+        # Arch number not yet measured per generation; the A2-era placeholder
+        # is kept so capability comparisons do not shift until we have real
+        # per-generation arch values.
         arch_version=ArchVersion(9, 1),
         device_name=props.name,
         device_count=torch.npu.device_count(),
@@ -525,7 +576,9 @@ def _detect_npu_platform() -> PlatformInfo:
         sm_features=frozenset({"tensor_core:f16", "tensor_core:bf16"}),
         runtime_features=frozenset({"runtime:acl_graph"}),
         interconnect=InterconnectInfo(topology="single_gpu"),
+        generation=generation,
     )
+
 
 
 def _detect_cuda_platform() -> PlatformInfo:
