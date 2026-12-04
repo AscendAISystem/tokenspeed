@@ -21,7 +21,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -4702,11 +4704,91 @@ from tokenspeed_kernel.ops.gemm.triton import (  # noqa: E402
 # the checkpoint's own precision.
 
 
+_NPU_MXFP4_DEQUANT_CACHE_ENV = "TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT"
+# key(id(weight)) -> (weakref(weight), weakref(weight_scale), BF16 expansion).
+# The key is the Python object identity, never the storage pointer, so a
+# recycled data_ptr cannot hit a stale entry; the weakrefs decide liveness.
+_npu_mxfp4_dequant_cache: dict[
+    int, tuple[weakref.ReferenceType, weakref.ReferenceType, torch.Tensor]
+] = {}
+# Test/observability hook: hits and misses of the opt-in expansion cache.
+_npu_mxfp4_dequant_cache_stats = {"hits": 0, "misses": 0}
+_npu_mxfp4_dequant_cache_lock = threading.Lock()
+
+
+def _npu_mxfp4_dequant_cache_enabled() -> bool:
+    return os.environ.get(_NPU_MXFP4_DEQUANT_CACHE_ENV, "0") == "1"
+
+
+def _drop_npu_mxfp4_dequant_cache(key: int, *dead_refs) -> None:
+    """Drop ``key`` once either source tensor dies; ignore a newer entry."""
+    with _npu_mxfp4_dequant_cache_lock:
+        entry = _npu_mxfp4_dequant_cache.get(key)
+        if entry is not None and any(
+            entry[0] is ref or entry[1] is ref for ref in dead_refs
+        ):
+            _npu_mxfp4_dequant_cache.pop(key, None)
+
+
 def _npu_mxfp4_dequantize_to_bf16(
     weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
-    """Expand packed MXFP4 ``[N, K/2]`` + UE8M0 ``[N, K/32]`` to BF16 ``[N, K]``."""
-    return dequantize_mxfp4(weight, weight_scale).to(torch.bfloat16)
+    """Expand packed MXFP4 ``[N, K/2]`` + UE8M0 ``[N, K/32]`` to BF16 ``[N, K]``.
+
+    The expansion is recomputed on every call by default. With
+    ``TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT=1`` the BF16 weight stays cached on
+    its NPU device and is reused while the same ``weight``/``weight_scale``
+    Python objects remain alive (checked by ``weakref`` identity, not by
+    storage pointer). The cache entry is dropped when either tensor is freed,
+    so a later allocation cannot receive a stale expansion.
+
+    Args:
+        weight: Packed MXFP4 weight on the NPU.
+        weight_scale: UE8M0 block scales for ``weight``.
+
+    Returns:
+        BF16 ``[N, K]`` expansion on the weight's device.
+
+    Note:
+        Memory cost is the full BF16 weight, not the packed checkpoint: a 20B
+        model expands to roughly 40 GB per device. Enable the cache only for
+        TP/EP-sharded runs that keep a share of the weights, or for small
+        weights whose repeated expansion dominates load time.
+    """
+    if not _npu_mxfp4_dequant_cache_enabled():
+        return dequantize_mxfp4(weight, weight_scale).to(torch.bfloat16)
+
+    key = id(weight)
+    with _npu_mxfp4_dequant_cache_lock:
+        entry = _npu_mxfp4_dequant_cache.get(key)
+        if entry is not None:
+            weight_ref, scale_ref, cached = entry
+            if weight_ref() is weight and scale_ref() is weight_scale:
+                _npu_mxfp4_dequant_cache_stats["hits"] += 1
+                return cached
+            # Stale: the identity changed or a source tensor is gone. Remove
+            # the old expansion before recomputing.
+            _npu_mxfp4_dequant_cache.pop(key, None)
+
+    dequantized = dequantize_mxfp4(weight, weight_scale).to(torch.bfloat16)
+
+    def _on_source_dead(*dead_refs):
+        _drop_npu_mxfp4_dequant_cache(key, *dead_refs)
+
+    with _npu_mxfp4_dequant_cache_lock:
+        # Re-check: another thread may have stored the entry while this one
+        # was expanding. Keep the first expansion so callers share one tensor.
+        entry = _npu_mxfp4_dequant_cache.get(key)
+        if entry is not None:
+            weight_ref, scale_ref, cached = entry
+            if weight_ref() is weight and scale_ref() is weight_scale:
+                _npu_mxfp4_dequant_cache_stats["hits"] += 1
+                return cached
+        weight_ref = weakref.ref(weight, _on_source_dead)
+        scale_ref = weakref.ref(weight_scale, _on_source_dead)
+        _npu_mxfp4_dequant_cache[key] = (weight_ref, scale_ref, dequantized)
+        _npu_mxfp4_dequant_cache_stats["misses"] += 1
+    return dequantized
 
 
 def _npu_mxfp4_linear_projection(
