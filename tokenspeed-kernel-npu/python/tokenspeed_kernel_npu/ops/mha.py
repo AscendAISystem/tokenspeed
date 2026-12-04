@@ -30,9 +30,16 @@ import torch_npu
 _CAUSAL_MASKS: dict[torch.device, torch.Tensor] = {}
 _BAND_MASKS: dict[tuple[torch.device, int], torch.Tensor] = {}
 
-# FIA v2 learnable_sink is the attention sinks carrier. It only accepts these
-# shapes: a per-query-head bf16 scalar, TND-family layouts, and head_dim <= 128.
+# Known Ascend MHA limits. FIA v2 learnable_sink is the attention sinks
+# carrier: it only accepts a per-query-head BF16 scalar, TND-family layouts,
+# and head_dim <= 128. FIA also has no logit-cap or LSE output. The runtime
+# backend (``MHAAttnBackend``) mirrors these as traits and rejects an
+# unsupported layer before this kernel runs; these constants keep the
+# last-line check for callers that reach the kernel directly.
+_SINK_DTYPE = torch.bfloat16
 _SINK_MAX_HEAD_DIM = 128
+_SUPPORTS_LOGIT_CAP = False
+_SUPPORTS_LSE = False
 
 
 def _causal_mask(device: torch.device) -> torch.Tensor:
@@ -76,13 +83,14 @@ def _check_options(
     sinks: torch.Tensor | None,
     return_lse: bool,
 ) -> None:
-    if logit_cap:
+    if not _SUPPORTS_LOGIT_CAP and logit_cap:
         raise NotImplementedError("Ascend MHA does not support logit caps")
-    if return_lse:
+    if not _SUPPORTS_LSE and return_lse:
         raise NotImplementedError("Ascend MHA does not return LSE")
-    if sinks is not None and sinks.dtype != torch.bfloat16:
+    if sinks is not None and sinks.dtype != _SINK_DTYPE:
         raise NotImplementedError(
-            "Ascend MHA sinks go through FIA v2 learnable_sink, which needs bfloat16"
+            "Ascend MHA sinks go through FIA v2 learnable_sink, which needs "
+            f"{_SINK_DTYPE}"
         )
 
 
