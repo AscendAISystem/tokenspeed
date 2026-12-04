@@ -580,7 +580,6 @@ def _detect_npu_platform() -> PlatformInfo:
     )
 
 
-
 def _detect_cuda_platform() -> PlatformInfo:
     """Detect NVIDIA CUDA platform."""
     import torch
