@@ -16,6 +16,11 @@ and the parameter reference in
 - Transformers 5.12.0.
 - A TokenSpeed checkout that also contains the `tokenspeed-kernel` and
   `tokenspeed-kernel-npu` source trees next to `python/`.
+- Build prerequisites for `tokenspeed-engine` when it is compiled from source:
+  a Rust toolchain (`cargo`), CMake, OpenSSL development headers, Python
+  development headers, and network access to fetch the pinned xgrammar source.
+  See [`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building)
+  for the full list.
 - The GPT-OSS-20B MXFP4 checkpoint.
 
 The other Ascend recipes in this repository baseline CANN 9.0.0. Set
@@ -51,6 +56,12 @@ export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspe
 
 - `ASCEND_RT_VISIBLE_DEVICES` selects which physical NPUs TokenSpeed sees.
 - Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the default path.
+- `TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT` opts into caching the BF16
+  dequantization of MXFP4 weights on NPU device memory. It is off by default;
+  set it to `1` to reuse the expansion across calls while the source weight
+  stays alive. The cache holds the full BF16 weight, about 40 GB for the 20B
+  model on one device, so enable it only for TP/EP-sharded runs that keep a
+  share of the weights or for small weights whose repeated expansion dominates.
 
 ## Start the server
 
@@ -82,6 +93,12 @@ For TP2, expose two NPUs and add
 `--tensor-parallel-size 2 --dense-tp-size 2 --moe-tp-size 2`. For EP2, use
 `--tensor-parallel-size 2 --ep-size 2` instead.
 
+`--all2all-backend deepep` is unavailable on NPU: DeepEP depends on the
+NVSHMEM transport and has no NPU implementation. TokenSpeed rewrites the
+requested backend to the backend-neutral HCCL path (`a2a_backend` becomes
+`none`) and logs a one-time warning at startup. Expert parallelism still works
+over HCCL.
+
 A quick smoke test after startup:
 
 ```bash
@@ -94,6 +111,18 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "max_tokens": 64
   }'
 ```
+
+## Known limitations
+
+- FP8 KV cache is not supported. `--kv-cache-dtype fp8` fails in
+  `fused_fp8_set_kv_buffer` with a BiSheng/LLVM compile error
+  (`unsupported datatype for arith::TruncFOp to hfusion`); keep
+  `--kv-cache-dtype auto` (BF16 KV).
+- A single card launched with `--max-model-len 131072` does not reach the full
+  window: the KV cache configuration caps the effective single-request input at
+  about 122,366 tokens, and the server logs
+  `cache=122367 model=131072 effective=122367 max_input=122366`. Raise the KV
+  cache budget to cover longer prompts.
 
 ## Troubleshooting
 

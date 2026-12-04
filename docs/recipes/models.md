@@ -1072,8 +1072,9 @@ visible NPU. Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the
 default path.
 
 The standard `mha` runtime backend selects the registered Ascend kernels on an
-NPU. It requires eager prefill and disabled PDL, so pass
-`--disable-prefill-graph` and `--disable-pdl` explicitly. Do not pass
+NPU. NPU prefill graphs are unlocked, so enable them when you need them; the
+validated command passes `--disable-prefill-graph` explicitly and keeps PDL
+disabled, so pass `--disable-pdl` explicitly. Do not pass
 `--enforce-eager`, because that also disables the decode ACL Graph. Although the
 graph flags retain their CUDA-oriented names for CLI compatibility, they control
 ACL Graph capture on an NPU. The command above captures decode batches 1, 2,
@@ -1669,6 +1670,11 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ```
 
+Set `TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT=1` to cache the BF16 MXFP4 weight
+expansion on NPU memory; it is off by default, and the 20B model expands to
+roughly 40 GB per device, so enable it only for TP/EP-sharded runs or small
+weights.
+
 The install script defaults to Triton-Ascend 3.2.1; the GPT-OSS-20B validation
 used 3.2.2, so request it explicitly when needed:
 
@@ -1767,6 +1773,15 @@ Known limitations on 910B3:
 - This recipe explicitly passes `--disable-prefill-graph`. Do not pass
   `--enforce-eager`, because that would also disable the decode ACL Graph.
   `--disable-pdl` is a hard NPU requirement.
+- FP8 KV cache is not supported: `--kv-cache-dtype fp8` fails in
+  `fused_fp8_set_kv_buffer` with a BiSheng/LLVM compile error
+  (`unsupported datatype for arith::TruncFOp to hfusion`). Keep
+  `--kv-cache-dtype auto`.
+- With `--max-model-len 131072` on one card, the KV cache configuration caps
+  the effective single-request input at about 122,366 tokens (the server logs
+  `max_input=122366`). Raise the KV cache budget for longer prompts.
+- `--all2all-backend deepep` falls back to the backend-neutral HCCL path
+  (`none`) on NPU and logs a one-time warning; DeepEP has no NPU transport.
 
 ## DeepSeek V4.1-Flash
 

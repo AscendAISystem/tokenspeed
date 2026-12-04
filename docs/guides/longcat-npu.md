@@ -29,10 +29,13 @@ test/ci_system/install_triton_ascend.sh
 ```
 
 The script installs Transformers 5.12.0, Triton 3.2.0, Triton-Ascend 3.2.1,
-`apache-tvm-ffi==0.1.13`, and installs `tokenspeed-kernel-npu` from this
+`apache-tvm-ffi==0.1.13.post3`, and installs `tokenspeed-kernel-npu` from this
 checkout in editable mode. It also compiles and executes a vector-add kernel
 and a TokenSpeed KV-cache kernel on the visible NPU, so it doubles as an
-installation smoke test.
+installation smoke test. Building `tokenspeed-engine` from source also needs a
+Rust toolchain (`cargo`), CMake, OpenSSL development headers, Python development
+headers, and network access to fetch the pinned xgrammar source; see
+[`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building).
 
 ## Configure the environment
 
