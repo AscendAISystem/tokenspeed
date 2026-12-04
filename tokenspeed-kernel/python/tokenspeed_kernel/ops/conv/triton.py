@@ -56,7 +56,11 @@ from tokenspeed_kernel.ops.conv._triton.sconv import (
     select_prefill_config,
 )
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
@@ -694,3 +698,57 @@ def triton_causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.conv import (
+        causal_conv1d_prefill as _npu_causal_conv1d_prefill,
+    )
+    from tokenspeed_kernel_npu.ops.conv import (
+        causal_conv1d_prefill_qkv as _npu_causal_conv1d_prefill_qkv,
+    )
+    from tokenspeed_kernel_npu.ops.conv import (
+        causal_conv1d_update as _npu_causal_conv1d_update,
+    )
+
+    # The Triton conv leaves compile neither in split-output form ("ptr type
+    # from different source not supported") nor in single-output form (Ascend
+    # UB overflow) on Triton-Ascend, so NPU gets the torch implementations.
+    _NPU_CONV_CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
+
+    @register_kernel(
+        "conv",
+        "causal_conv1d_prefill",
+        name="torch_npu_causal_conv1d_prefill",
+        solution="torch_npu",
+        capability=_NPU_CONV_CAPABILITY,
+        signatures=format_signatures("x", "dense", _CONV_DTYPES),
+        priority=Priority.PERFORMANT,
+    )
+    def torch_npu_causal_conv1d_prefill(**kwargs):
+        return _npu_causal_conv1d_prefill(**kwargs)
+
+    @register_kernel(
+        "conv",
+        "causal_conv1d_prefill_qkv",
+        name="torch_npu_causal_conv1d_prefill_qkv",
+        solution="torch_npu",
+        capability=_NPU_CONV_CAPABILITY,
+        signatures=format_signatures("x", "dense", _CONV_DTYPES),
+        priority=Priority.PERFORMANT,
+        traits={"l2norm_head_dim": frozenset({None})},
+    )
+    def torch_npu_causal_conv1d_prefill_qkv(**kwargs):
+        return _npu_causal_conv1d_prefill_qkv(**kwargs)
+
+    @register_kernel(
+        "conv",
+        "causal_conv1d_update",
+        name="torch_npu_causal_conv1d_update",
+        solution="torch_npu",
+        capability=_NPU_CONV_CAPABILITY,
+        signatures=format_signatures("x", "dense", _CONV_DTYPES),
+        priority=Priority.PERFORMANT,
+    )
+    def torch_npu_causal_conv1d_update(**kwargs):
+        return _npu_causal_conv1d_update(**kwargs)

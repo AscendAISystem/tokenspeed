@@ -24,12 +24,33 @@ import torch
 from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel_npu.ops.layernorm import gemma_rmsnorm as _npu_gemma_rmsnorm
 from tokenspeed_kernel_npu.ops.layernorm import qk_rmsnorm as _npu_qk_rmsnorm
 from tokenspeed_kernel_npu.ops.layernorm import rmsnorm
 
 __all__ = ["qk_rmsnorm", "rmsnorm", "weightless_rmsnorm_gated_sigmoid"]
 
 _FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
+
+
+@register_kernel(
+    "layernorm",
+    "gemma_rmsnorm",
+    name="torch_npu_gemma_rmsnorm",
+    solution="torch_npu",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=format_signatures("x", "dense", _FLOAT_DTYPES),
+    priority=Priority.PERFORMANT,
+)
+def gemma_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Ascend Gemma RMSNorm: the Triton kernel (add_rmsnorm) fails to compile
+    on Triton-Ascend, so the NPU torch composition is selected instead."""
+    return _npu_gemma_rmsnorm(x, weight, eps, residual)
 
 
 @register_kernel(

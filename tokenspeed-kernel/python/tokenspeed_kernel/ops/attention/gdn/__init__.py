@@ -588,11 +588,30 @@ def _torch_gdn_decode_step(
     decay = torch.exp(log_decay)
     beta = torch.sigmoid(b.float())
     out = torch.empty(batch, 1, num_v_heads, head_v, dtype=v.dtype, device=v.device)
+    # Decode runs inside an ACL Graph capture, so no host read of a device
+    # tensor is allowed. Reads gather with clamped indices and padded rows
+    # write their current state back (a no-op), staying correct on replay.
+    read_safe = torch.where(
+        initial_state_indices >= 0,
+        initial_state_indices,
+        torch.zeros_like(initial_state_indices),
+    )
+    if output_state_indices is None:
+        write_idx = read_safe
+        write_valid = initial_state_indices >= 0
+    else:
+        write_idx = torch.where(
+            output_state_indices >= 0,
+            output_state_indices,
+            torch.zeros_like(output_state_indices),
+        )
+        write_valid = output_state_indices >= 0
     for i in range(batch):
-        read = int(initial_state_indices[i])
-        if read < 0:
-            continue
-        state = initial_state[read].transpose(-2, -1).float()  # [HV, K, V]
+        state = (
+            initial_state.index_select(0, read_safe[i : i + 1])[0]
+            .transpose(-2, -1)
+            .float()
+        )  # [HV, K, V]
         state = state * decay[i, 0][:, None, None]
         kv_mem = torch.einsum("hk,hkv->hv", k[i, 0].float(), state)
         delta = (v[i, 0].float() - kv_mem) * beta[i, 0][:, None]
@@ -600,9 +619,13 @@ def _torch_gdn_decode_step(
         out[i, 0] = (
             torch.einsum("hk,hkv->hv", q[i, 0].float(), state) * scale
         ).to(out.dtype)
-        write = read if output_state_indices is None else int(output_state_indices[i])
-        if write >= 0:
-            initial_state[write] = state.transpose(-2, -1).to(initial_state.dtype)
+        current = initial_state.index_select(0, write_idx[i : i + 1])[0]
+        write_state = torch.where(
+            write_valid[i], state.transpose(-2, -1).to(initial_state.dtype), current
+        )
+        initial_state.index_copy_(
+            0, write_idx[i : i + 1], write_state.unsqueeze(0)
+        )
     return out
 
 

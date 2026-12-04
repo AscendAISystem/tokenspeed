@@ -38,7 +38,7 @@ from tokenspeed_kernel.ops.layernorm.fused_norm import (
     weightless_rmsnorm_gated_sigmoid,
 )
 from tokenspeed_kernel.ops.layernorm.triton import (
-    add_rmsnorm,
+    add_rmsnorm as _triton_add_rmsnorm,
 )
 from tokenspeed_kernel.ops.layernorm.triton import (
     gated_residual_combine_norm as _gated_residual_combine_norm,
@@ -60,6 +60,9 @@ _platform = current_platform()
 if _platform.is_npu:
     from tokenspeed_kernel.ops.layernorm.ascend import qk_rmsnorm as _qk_rmsnorm
     from tokenspeed_kernel.ops.layernorm.ascend import rmsnorm as _rmsnorm
+    from tokenspeed_kernel_npu.ops.layernorm import (
+        add_rmsnorm as _npu_add_rmsnorm,
+    )
 elif _platform.is_amd:
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import rmsnorm as triton_rmsnorm
@@ -69,6 +72,49 @@ else:
     )
     from tokenspeed_kernel.ops.layernorm.flashinfer import rmsnorm as _rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
+
+
+def add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    x2: torch.Tensor | None,
+    out: torch.Tensor,
+    out_fp8: torch.Tensor | None,
+    fp8_scale: torch.Tensor | None,
+    out_fp4: tuple[torch.Tensor, torch.Tensor] | None,
+    fp4_scale: torch.Tensor | None,
+    gemma: bool,
+) -> None:
+    """``residual += x (+ x2)``, then RMSNorm, optionally also into static FP8 or NVFP4.
+
+    NPU runs the fused op through ``npu_add_rms_norm`` (the Triton kernel
+    fails to compile on Triton-Ascend) and does not write quantized copies.
+    """
+    if _platform.is_npu:
+        if out_fp8 is not None or out_fp4 is not None:
+            raise NotImplementedError(
+                "Ascend add_rmsnorm does not write FP8/FP4 copies"
+            )
+        _npu_add_rmsnorm(
+            x, residual, weight, eps, x2=x2, out=out, gemma=gemma
+        )
+        return
+    _triton_add_rmsnorm(
+        x,
+        residual,
+        weight,
+        eps,
+        x2=x2,
+        out=out,
+        out_fp8=out_fp8,
+        fp8_scale=fp8_scale,
+        out_fp4=out_fp4,
+        fp4_scale=fp4_scale,
+        gemma=gemma,
+    )
 
 
 def rmsnorm(
