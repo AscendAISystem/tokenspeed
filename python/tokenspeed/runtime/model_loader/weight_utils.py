@@ -48,6 +48,7 @@ import torch
 from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from tqdm.auto import tqdm
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -76,6 +77,27 @@ KV_CACHE_SCALE_SUFFIXES = (
 )
 
 _AUXILIARY_SAFETENSORS_FILES = {"input_scales.safetensors"}
+
+# Quantization schemes with no Ascend (NPU) native kernel. NPU serves bf16
+# weights through the W22-W25 layer/op bf16 fallbacks; those fallbacks only get
+# a chance once the loader stops rejecting the request. When the checkpoint
+# carries no resolvable quant config for the requested scheme (e.g. bf16-native
+# weights served with ``--quantization nvfp4``), the loader degrades to
+# unquantized bf16 instead of failing before the model can build.
+_NPU_BF16_FALLBACK_QUANTS = frozenset(
+    {
+        "nvfp4",
+        "mxfp4",
+        "mxfp8",
+        "mxfp8_nvfp4",
+        "fp8",
+        "fp8_weight_only",
+        "w8a8_fp8",
+        "w8a16_fp8_block",
+        "modelopt_mixed",
+        "inkling2",
+    }
+)
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
@@ -176,9 +198,25 @@ def with_hf_quant_layers(quant_cfg: dict, hf_quant: dict) -> dict:
     return {**quant_cfg, "quantized_layers": layers}
 
 
+def _npu_bf16_fallback_active(model_config: ModelConfig) -> bool:
+    """Whether NPU should degrade this quantization request to unquantized bf16.
+
+    NVFP4/MXFP4/MXFP8/FP8 have no Ascend kernel; NPU serves bf16 weights
+    through the W22-W25 layer/op bf16 fallbacks. When the checkpoint carries
+    no resolvable quant config for the requested scheme (e.g. bf16-native
+    weights served with ``--quantization nvfp4``), the loader degrades to
+    unquantized bf16 instead of failing before the model can build. GPU/AMD
+    platforms and schemes with native kernels keep their existing behavior.
+    """
+    return (
+        current_platform().is_npu
+        and model_config.quantization in _NPU_BF16_FALLBACK_QUANTS
+    )
+
+
 def get_quant_config(
     model_config: ModelConfig, load_config: LoadConfig
-) -> QuantizationConfig:
+) -> QuantizationConfig | None:
     quant_cls = get_quantization_config(model_config.quantization)
 
     # Read the quantization config from the HF model config, if available.
@@ -215,6 +253,17 @@ def get_quant_config(
 
     # If the quantization config is not found, use the default config.
     if not possible_config_filenames:
+        if _npu_bf16_fallback_active(model_config):
+            # Scheme has no Ascend kernel and the checkpoint carries no
+            # quant config to resolve (bf16-native weights); degrade to
+            # unquantized bf16 instead of defaulting into a dynamic
+            # FP8/MXFP4 path that has no NPU kernel.
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): no "
+                "checkpoint quant config found; serving unquantized bf16 "
+                "weights (W22-W25 layer/op bf16 fallbacks apply)."
+            )
+            return None
         return quant_cls()
 
     config_files = glob.glob(os.path.join(hf_folder, "*.json"))
@@ -223,8 +272,23 @@ def get_quant_config(
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if _npu_bf16_fallback_active(model_config):
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): no "
+                "checkpoint quant config file found; serving unquantized bf16 "
+                "weights (W22-W25 layer/op bf16 fallbacks apply)."
+            )
+            return None
         raise ValueError(f"Cannot find the config file for {model_config.quantization}")
     if len(quant_config_files) > 1:
+        if _npu_bf16_fallback_active(model_config):
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): multiple "
+                f"checkpoint quant config files found ({quant_config_files}); "
+                "serving unquantized bf16 weights (W22-W25 layer/op bf16 "
+                "fallbacks apply)."
+            )
+            return None
         raise ValueError(
             f"Found multiple config files for {model_config.quantization}: "
             f"{quant_config_files}"
@@ -239,6 +303,14 @@ def get_quant_config(
             producer = config.get("producer", {}).get("name", "modelopt")
             if producer == "modelopt":
                 return quant_cls.from_config(config)
+            elif _npu_bf16_fallback_active(model_config):
+                logger.warning(
+                    f"{model_config.quantization} → bf16 fallback (NPU): "
+                    f"unsupported checkpoint quant producer {producer!r} in "
+                    f"{f}; serving unquantized bf16 weights (W22-W25 layer/op "
+                    "bf16 fallbacks apply)."
+                )
+                return None
             else:
                 raise ValueError(
                     f"Unsupported quantization config"

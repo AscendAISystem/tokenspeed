@@ -133,6 +133,14 @@ def _get_quantization_config(
     """Get the quantization config."""
     if model_config.quantization is not None:
         quant_config = get_quant_config(model_config, load_config)
+        if quant_config is None:
+            # NPU bf16 fallback: the requested quantization scheme (e.g.
+            # nvfp4/mxfp4/mxfp8/fp8) has no Ascend kernel and the checkpoint
+            # carries no resolvable quant config, so the loader degrades to
+            # unquantized bf16 (see weight_utils.get_quant_config). Skip the
+            # GPU capability/dtype gates and build the model unquantized; the
+            # W22-W25 layer/op bf16 fallbacks then run.
+            return None
         platform = current_platform()
         capability = platform.arch_version.major * 10 + platform.arch_version.minor
         if capability < quant_config.get_min_capability():
