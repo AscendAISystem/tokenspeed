@@ -406,6 +406,12 @@ def _fp8_e4m3_bits_to_bf16(u8: torch.Tensor) -> torch.Tensor:
     ``mant/8 * 2^-6``; the sign applied after. Every E4M3 value is exactly
     representable in BF16, so this matches ``fp8.to(float32)`` bit for bit
     (verified 0 mismatch over real weights including subnormals).
+
+    E4M3FN has no Inf: the ``exp == 0xF, mant == 0x7`` encoding (0x7F/0xFF) is
+    NaN, which must map to a BF16 NaN rather than decode to a finite 480
+    (the plain mantissa/exponent formula would). ``0x7E/0xFE`` (``mant == 6``)
+    is the largest finite value in E4M3FN, matching ``torch`` (448.0), so it
+    is kept on the normal path.
     """
     b = u8.to(torch.int16)
     sign = (b >> 7) & 0x1
@@ -413,6 +419,7 @@ def _fp8_e4m3_bits_to_bf16(u8: torch.Tensor) -> torch.Tensor:
     mant = b & 0x7
     signf = sign.to(torch.float32) * (-2.0) + 1.0
     is_sub = exp == 0
+    is_nan = (exp == 0xF) & (mant == 0x7)
     mantissa_f = 1.0 + mant.to(torch.float32) / 8.0
     sub_mant_f = mant.to(torch.float32) / 8.0
     val = torch.where(
@@ -420,6 +427,7 @@ def _fp8_e4m3_bits_to_bf16(u8: torch.Tensor) -> torch.Tensor:
         sub_mant_f * (2.0 ** -6),
         mantissa_f * torch.pow(2.0, exp.to(torch.float32) - 7.0),
     )
+    val = torch.where(is_nan, torch.full_like(val, float("nan")), val)
     return (val * signf).to(torch.bfloat16)
 
 
