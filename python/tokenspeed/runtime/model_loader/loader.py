@@ -64,7 +64,10 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     initialize_dummy_weights,
     non_unit_kv_scale_message,
     np_cache_weights_iterator,
+    npu_dequant_fp8_weight_stream,
+    npu_fp8_block_dequant_active,
     pt_weights_iterator,
+    read_block_scale_inv_map,
     runai_streamer_weights_iterator,
     safetensors_filtered_weights_iterator,
     safetensors_tensor_shapes,
@@ -651,6 +654,12 @@ class DefaultModelLoader(BaseModelLoader):
             with startup_phase("weights.read_copy"):
                 kv_cache_scales: dict[str, torch.Tensor] = {}
                 checkpoint_shapes: dict[str, tuple[int, ...]] = {}
+                # M3 loader dequant (W38): a block-wise FP8-serialized
+                # checkpoint cannot run quantized on NPU (torch_npu has no FP8
+                # arithmetic). ``get_quant_config`` already degraded the build
+                # to unquantized bf16; here every FP8 weight is dequantized by
+                # its weight_scale_inv on the CPU as it streams in.
+                npu_fp8_dequant = npu_fp8_block_dequant_active(model_config)
 
                 def startup_weights():
                     for prepared in self._get_checkpoint_sources(
@@ -660,7 +669,21 @@ class DefaultModelLoader(BaseModelLoader):
                         model_config.mapping,
                     ):
                         checkpoint_shapes.update(prepared.read_shapes())
-                        yield from prepared.weights
+                        weights = prepared.weights
+                        if npu_fp8_dequant:
+                            if not prepared.safetensors_files:
+                                raise RuntimeError(
+                                    "NPU block-wise FP8 dequant requires "
+                                    "safetensors checkpoint shards to read "
+                                    "weight_scale_inv."
+                                )
+                            weights = npu_dequant_fp8_weight_stream(
+                                weights,
+                                read_block_scale_inv_map(
+                                    prepared.safetensors_files, prepared.prefix
+                                ),
+                            )
+                        yield from weights
 
                 model.load_weights(
                     split_kv_cache_scales(startup_weights(), kv_cache_scales)

@@ -214,6 +214,135 @@ def _npu_bf16_fallback_active(model_config: ModelConfig) -> bool:
     )
 
 
+# FP8 dtypes a block-wise serialized checkpoint may store its weights in. The
+# Ascend (NPU) runtime has no FP8 arithmetic (``Float8_e4m3fn has not been
+# supported``), so the loader dequantizes these to BF16 on the CPU at load
+# time (M3 loader dequant; see workflow_state "MoE fp8 权重替代方法").
+_FP8_DTYPES: tuple[torch.dtype, ...] = (torch.float8_e4m3fn,)
+if hasattr(torch, "float8_e5m2"):
+    _FP8_DTYPES = (*_FP8_DTYPES, torch.float8_e5m2)
+
+
+def _resolve_hf_quant_config(model_config: ModelConfig) -> dict | None:
+    """The checkpoint's ``quantization_config`` (or vision ``text_config`` /
+    ``compression_config``) as a plain dict, as ``get_quant_config`` reads it."""
+    hf_quant_config = getattr(model_config.hf_config, "quantization_config", None)
+    hf_text_config = getattr(model_config.hf_config, "text_config", None)
+    if hf_quant_config is None and hf_text_config is not None:
+        hf_quant_config = getattr(hf_text_config, "quantization_config", None)
+    if hf_quant_config is None:
+        hf_quant_config = getattr(model_config.hf_config, "compression_config", None)
+    return hf_quant_config if isinstance(hf_quant_config, dict) else None
+
+
+def npu_fp8_block_dequant_active(model_config: ModelConfig) -> bool:
+    """Whether NPU must dequantize a block-wise FP8-serialized checkpoint to BF16.
+
+    torch_npu has no FP8 kernels, so a checkpoint that ships block-wise FP8
+    weights (``quant_method`` in the FP8 family with ``weight_block_size`` and
+    a per-block ``weight_scale_inv``) cannot run quantized on NPU. When this
+    returns True the loader builds the model unquantized (BF16) and
+    ``npu_dequant_fp8_weight_stream`` dequantizes every FP8 weight by its
+    block scale on the CPU during the weight stream. GPU/AMD platforms and
+    non-FP8 schemes keep their existing behavior.
+    """
+    if not current_platform().is_npu:
+        return False
+    if model_config.quantization not in _NPU_BF16_FALLBACK_QUANTS:
+        return False
+    hf_quant_config = _resolve_hf_quant_config(model_config)
+    if hf_quant_config is None:
+        return False
+    quant_method = str(hf_quant_config.get("quant_method", "")).lower()
+    if "fp8" not in quant_method or "mxfp8" in quant_method:
+        return False
+    return hf_quant_config.get("weight_block_size") is not None
+
+
+def npu_dequant_block_fp8_weight(
+    weight: torch.Tensor, scale_inv: torch.Tensor
+) -> torch.Tensor:
+    """Dequantize one block-wise FP8 weight on the CPU to BF16.
+
+    Args:
+        weight: ``[out, in]`` FP8 weight (E4M3/E5M2) read from the checkpoint.
+        scale_inv: The weight's per-block reciprocal scale ``[ceil(out/bn),
+            ceil(in/bk)]`` (HF ``weight_block_size`` = ``(bn, bk)``), one
+            element per block.
+
+    Returns:
+        ``[out, in]`` BF16 tensor holding ``weight.float() * scale_inv``
+        expanded to the weight's shape, computed in FP32 and rounded once to
+        BF16 (the dtype the NPU BF16 MoE/GEMM path consumes).
+    """
+    if weight.dtype not in _FP8_DTYPES:
+        raise TypeError(f"block-wise FP8 dequant expects an FP8 weight, got {weight.dtype}")
+    if weight.ndim != 2 or scale_inv.ndim != 2:
+        raise ValueError(
+            "block-wise FP8 dequant requires a 2-D weight and block scale, got "
+            f"weight{tuple(weight.shape)} scale{tuple(scale_inv.shape)}"
+        )
+    out, inn = weight.shape
+    s_out, s_in = scale_inv.shape
+    if s_out == 0 or s_in == 0 or out % s_out or inn % s_in:
+        raise ValueError(
+            f"block scale {tuple(scale_inv.shape)} does not tile weight "
+            f"{tuple(weight.shape)} into equal blocks"
+        )
+    block_n, block_k = out // s_out, inn // s_in
+    scale = scale_inv.to(torch.float32).repeat_interleave(block_n, dim=0)
+    scale = scale.repeat_interleave(block_k, dim=1)
+    return (weight.to(torch.float32) * scale).to(torch.bfloat16)
+
+
+def read_block_scale_inv_map(
+    safetensors_files: Iterable[str], prefix: str = ""
+) -> dict[str, torch.Tensor]:
+    """Read every ``*.weight_scale_inv`` tensor from the checkpoint shards.
+
+    Block-wise FP8 checkpoints ship one small reciprocal block scale per FP8
+    weight (``<weight-name>.weight_scale_inv``). Pre-reading them lets the
+    weight stream dequantize an FP8 weight as soon as it is yielded, whatever
+    the shard/tensor order. Keys are the (prefixed) weight names the stream
+    yields, so a weight looks its scale up by ``name``.
+    """
+    scale_map: dict[str, torch.Tensor] = {}
+    for path in safetensors_files:
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                if key.endswith(".weight_scale_inv"):
+                    # ``...gate_proj.weight_scale_inv`` -> key by the weight
+                    # name ``...gate_proj.weight`` the stream yields.
+                    weight_name = key[: -len("_scale_inv")]
+                    scale_map[prefix + weight_name] = handle.get_tensor(key)
+    return scale_map
+
+
+def npu_dequant_fp8_weight_stream(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    scale_map: dict[str, torch.Tensor],
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Dequantize FP8 weights to BF16 and consume their block scales.
+
+    Runs only for NPU block-wise FP8-serialized checkpoints (see
+    ``npu_fp8_block_dequant_active``). Each FP8 weight that has a
+    ``weight_scale_inv`` sibling is dequantized on the CPU; the scale tensors
+    themselves are consumed (the model builds unquantized BF16, so no
+    parameter receives them). Non-FP8 tensors (embeddings, norms, router gate,
+    already-BF16 weights) pass through unchanged.
+    """
+    for name, tensor in weights:
+        if name.endswith(".weight_scale_inv"):
+            # The dequantized model has no block-scale parameter; the scale is
+            # only read through ``scale_map`` when its weight is consumed.
+            continue
+        scale = scale_map.get(name)
+        if scale is not None and tensor.dtype in _FP8_DTYPES:
+            yield name, npu_dequant_block_fp8_weight(tensor, scale)
+            continue
+        yield name, tensor
+
+
 def get_quant_config(
     model_config: ModelConfig, load_config: LoadConfig
 ) -> QuantizationConfig | None:
@@ -246,6 +375,20 @@ def get_quant_config(
                 with open(hf_quant_path, encoding="utf-8") as f:
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
+        if npu_fp8_block_dequant_active(model_config):
+            # M3 loader dequant (W38): a block-wise FP8-serialized checkpoint
+            # has no Ascend kernel (torch_npu has no FP8 arithmetic). Build the
+            # model unquantized (bf16) and let the weight stream dequantize
+            # every FP8 weight by its block weight_scale_inv on the CPU; the
+            # bf16 MoE/dense paths then run. GPU/AMD keep the FP8 config.
+            logger.warning(
+                f"{model_config.quantization} → bf16 dequant (NPU): checkpoint "
+                "ships block-wise FP8 weights (weight_block_size + "
+                "weight_scale_inv), which have no Ascend kernel; serving "
+                "unquantized bf16 weights dequantized at load (W38 M3 loader "
+                "dequant)."
+            )
+            return None
         return quant_cls.from_config(hf_quant_config)
     hf_folder = _json_folder(model_config, load_config)
 
