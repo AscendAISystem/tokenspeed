@@ -259,6 +259,60 @@ def npu_fp8_block_dequant_active(model_config: ModelConfig) -> bool:
     return hf_quant_config.get("weight_block_size") is not None
 
 
+# Dense projections that have no Ascend FP8 kernel and are therefore served
+# BF16 under the single-card FP8-resident path (M2-R2/W39, V05): their FP8
+# weights are dequantized on the CPU at load exactly as the M3/W38 path does.
+# Routed experts are NOT matched: they stay FP8-resident (UINT8) and are
+# software-dequantized per active subset in forward. Qwen3 builds a fused
+# ``qkv_proj`` (checkpoint q/k/v map into it) plus a separate ``o_proj``.
+_NPU_FP8_RESIDENT_DENSE_IGNORED = [
+    r"re:.*\.self_attn\.qkv_proj$",
+    r"re:.*\.self_attn\.o_proj$",
+]
+
+
+def npu_fp8_subset_resident_active(model_config: ModelConfig) -> bool:
+    """Whether NPU single-card keeps a block-wise FP8 checkpoint FP8-resident.
+
+    M2-R2 (W39, V05): the routed-expert FP8 bytes stay resident on the NPU as
+    UINT8 (31G fits one 910B3, the 61G BF16 resident bank does not) and the MoE
+    apply software-dequantizes only the active expert subset per forward step
+    (``ascend_fp8_subset_moe_apply``). When this returns True the loader builds
+    the model with its FP8 quant config resolved — the MoE layer allocates
+    UINT8 expert parameters plus FP32 ``weight_scale_inv`` — while dense q/k/v/o
+    projections are exempted to BF16 and dequantized on the CPU at load.
+
+    This is the single-card counterpart of ``npu_fp8_block_dequant_active``
+    (M3/W38, multi-card V06): the two are mutually exclusive by world size, so
+    M3 keeps its verified multi-card behavior and W39 takes over single card.
+    """
+    if not current_platform().is_npu:
+        return False
+    mapping = getattr(model_config, "mapping", None)
+    world_size = getattr(mapping, "world_size", None)
+    if world_size != 1:
+        return False
+    if model_config.quantization not in _NPU_BF16_FALLBACK_QUANTS:
+        return False
+    hf_quant_config = _resolve_hf_quant_config(model_config)
+    if hf_quant_config is None:
+        return False
+    quant_method = str(hf_quant_config.get("quant_method", "")).lower()
+    if "fp8" not in quant_method or "mxfp8" in quant_method:
+        return False
+    return hf_quant_config.get("weight_block_size") is not None
+
+
+def npu_fp8_subset_dense_ignored_layers() -> list[str]:
+    """Dense ignored-layer patterns for the FP8-resident single-card loader.
+
+    Exposed so the loader's ``get_quant_config`` can extend the checkpoint's
+    ``modules_to_not_convert`` with the dense projections the NPU serves BF16.
+    """
+    return list(_NPU_FP8_RESIDENT_DENSE_IGNORED)
+
+
+
 def npu_dequant_block_fp8_weight(
     weight: torch.Tensor, scale_inv: torch.Tensor
 ) -> torch.Tensor:
@@ -343,6 +397,45 @@ def npu_dequant_fp8_weight_stream(
         yield name, tensor
 
 
+def _is_npu_fp8_expert_tensor(name: str) -> bool:
+    """Whether ``name`` is a routed-expert weight or scale tensor."""
+    return ".mlp.experts." in name and "_proj.weight" in name
+
+
+def npu_resident_fp8_weight_stream(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    scale_map: dict[str, torch.Tensor],
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Keep routed-expert FP8 weights resident as UINT8; dequantize the rest.
+
+    Runs only for NPU single-card block-wise FP8 checkpoints (see
+    ``npu_fp8_subset_resident_active``). Routed-expert weights
+    (``...mlp.experts.<i>.<proj>.weight``) are yielded as a UINT8 view so they
+    load byte-for-byte into the layer's UINT8 expert parameters and stay
+    FP8-resident; their ``weight_scale_inv`` tensors pass through so they load
+    into the FP32 block-scale parameters. Every other FP8 weight (dense q/k/v/o
+    projections, which the model builds BF16) is dequantized on the CPU by its
+    block scale exactly as the M3/W38 path does, and its scale is consumed.
+    """
+    for name, tensor in weights:
+        if name.endswith(".weight_scale_inv"):
+            if _is_npu_fp8_expert_tensor(name):
+                # The FP8-resident MoE layer owns a block-scale parameter.
+                yield name, tensor
+            continue
+        if _is_npu_fp8_expert_tensor(name) and tensor.dtype in _FP8_DTYPES:
+            # Keep the raw FP8 bytes; ``ascend_fp8_subset_moe_apply`` software-
+            # dequantizes only the active experts per forward step.
+            yield name, tensor.view(torch.uint8)
+            continue
+        scale = scale_map.get(name)
+        if scale is not None and tensor.dtype in _FP8_DTYPES:
+            yield name, npu_dequant_block_fp8_weight(tensor, scale)
+            continue
+        yield name, tensor
+
+
+
 def get_quant_config(
     model_config: ModelConfig, load_config: LoadConfig
 ) -> QuantizationConfig | None:
@@ -375,6 +468,24 @@ def get_quant_config(
                 with open(hf_quant_path, encoding="utf-8") as f:
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
+        if npu_fp8_subset_resident_active(model_config):
+            # M2-R2 loader (W39, single-card V05): the routed experts stay
+            # FP8-resident (UINT8) and are software-dequantized per active
+            # subset in forward, so the model builds with its FP8 config
+            # resolved. Dense q/k/v/o projections have no Ascend FP8 kernel and
+            # are exempted to BF16 (dequantized on the CPU at load by
+            # ``npu_resident_fp8_weight_stream``).
+            quant_config = quant_cls.from_config(hf_quant_config)
+            quant_config.ignored_layers = list(quant_config.ignored_layers) + (
+                npu_fp8_subset_dense_ignored_layers()
+            )
+            logger.warning(
+                f"{model_config.quantization} → FP8-resident (NPU single card): "
+                "routed experts stay FP8 (UINT8) and are software-dequantized "
+                "per active subset (W39 M2-R2 subset dequant); dense q/k/v/o "
+                "served bf16 dequantized at load."
+            )
+            return quant_config
         if npu_fp8_block_dequant_active(model_config):
             # M3 loader dequant (W38): a block-wise FP8-serialized checkpoint
             # has no Ascend kernel (torch_npu has no FP8 arithmetic). Build the

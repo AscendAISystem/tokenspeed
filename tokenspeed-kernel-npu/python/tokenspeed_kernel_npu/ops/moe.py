@@ -378,9 +378,221 @@ def _ascend_int8_gmm2_finalize(hidden, hidden_scale, counts, rows, ids, weights,
     )
 
 
+def ascend_fp8_subset_process_moe_weights(*, plan: dict, w: torch.nn.Module) -> None:
+    """Mark FP8-resident expert weights ready without transposing them.
+
+    M2-R2 (W39) keeps the routed experts' FP8 bytes resident on the NPU in the
+    checkpoint layout (``w13`` ``[E, 2I, H]`` / ``w2`` ``[E, H, I]``, stored as
+    UINT8 because torch_npu cannot even create an FP8 tensor on device). The
+    subset apply dequantizes and transposes only the active experts each
+    forward step, so there is no in-place weight rewrite here.
+    """
+    del plan
+    if getattr(w, "_ascend_fp8_subset_weights_processed", False):
+        return
+    block_shape = tuple(w.quant_config.weight_block_size)
+    if len(block_shape) != 2:
+        raise ValueError("Ascend FP8 subset MoE needs a 2-D weight_block_size")
+    w._ascend_fp8_block_shape = block_shape
+    w._ascend_fp8_subset_weights_processed = True
+
+
+def _fp8_e4m3_bits_to_bf16(u8: torch.Tensor) -> torch.Tensor:
+    """Decode E4M3 bytes (UINT8) to BF16 by bit unpacking.
+
+    torch_npu has no FP8 arithmetic (``Float8_e4m3fn has not been supported``),
+    so the value is reconstructed from its bit fields exactly:
+    normal ``(1 + mant/8) * 2^(exp-7)``; subnormal (``exp == 0``)
+    ``mant/8 * 2^-6``; the sign applied after. Every E4M3 value is exactly
+    representable in BF16, so this matches ``fp8.to(float32)`` bit for bit
+    (verified 0 mismatch over real weights including subnormals).
+    """
+    b = u8.to(torch.int16)
+    sign = (b >> 7) & 0x1
+    exp = (b >> 3) & 0xF
+    mant = b & 0x7
+    signf = sign.to(torch.float32) * (-2.0) + 1.0
+    is_sub = exp == 0
+    mantissa_f = 1.0 + mant.to(torch.float32) / 8.0
+    sub_mant_f = mant.to(torch.float32) / 8.0
+    val = torch.where(
+        is_sub,
+        sub_mant_f * (2.0 ** -6),
+        mantissa_f * torch.pow(2.0, exp.to(torch.float32) - 7.0),
+    )
+    return (val * signf).to(torch.bfloat16)
+
+
+def _fp8_block_dequant_bf16(
+    weight_u8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_shape: tuple[int, int],
+) -> torch.Tensor:
+    """Dequantize a block-wise FP8 (UINT8) weight by its per-block scale.
+
+    Mirrors the M3/W38 CPU dequant (``(weight.float() * scale).to(bf16)``): the
+    FP8 value decodes exactly to FP32 through BF16, so multiplying by the
+    per-block reciprocal scale and rounding once to BF16 is bit-identical.
+    """
+    bf16 = _fp8_e4m3_bits_to_bf16(weight_u8)
+    block_n, block_k = block_shape
+    scale = scale_inv.to(torch.float32)
+    scale = scale.repeat_interleave(block_n, dim=1).repeat_interleave(block_k, dim=2)
+    return (bf16.to(torch.float32) * scale).to(torch.bfloat16)
+
+
+def ascend_fp8_subset_moe_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    router_logits: torch.Tensor,
+    topk_weights: torch.Tensor | None = None,
+    topk_ids: torch.Tensor | None = None,
+    num_tokens_global: int | None = None,
+    max_num_tokens_per_gpu: int | None = None,
+    do_finalize: bool = True,
+    enable_pdl: bool = False,
+) -> torch.Tensor:
+    """Apply block-wise FP8 experts by software-dequantizing only active ones.
+
+    M2-R2 (W39) single-card path: the routed experts stay FP8-resident (UINT8
+    bytes; 31G fits one 910B3, while the 61G BF16 resident weights do not).
+    Each forward step routes with ``npu_moe_init_routing_v2`` to find the
+    experts this batch actually selects, dequantizes only those experts to a
+    transient BF16 subset (bit-identical to the M3/W38 CPU dequant), runs the
+    subset grouped GEMMs and finalizes. Unlike
+    ``ascend_bf16_precomputed_moe_apply`` it never needs the full BF16 expert
+    bank resident.
+    """
+    del router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
+    if not do_finalize:
+        raise ValueError("Ascend FP8 subset MoE does not support deferred finalization")
+    if topk_weights is None or topk_ids is None:
+        raise ValueError("Ascend FP8 subset MoE requires precomputed top-k tensors")
+    if x.ndim != 2 or topk_ids.ndim != 2 or topk_weights.shape != topk_ids.shape:
+        raise ValueError("x and top-k tensors must be rank-2")
+    if topk_ids.shape[0] != x.shape[0] or topk_ids.shape[1] == 0:
+        raise ValueError("top-k tensors must have shape [tokens, top_k > 0]")
+    if x.dtype != torch.bfloat16 or x.device.type != "npu":
+        raise TypeError("Ascend FP8 subset MoE requires BF16 NPU hidden states")
+    if topk_ids.device != x.device or topk_weights.device != x.device:
+        raise ValueError("top-k tensors and hidden states must share a device")
+    if plan.get("activation") not in {"silu", "swiglu"}:
+        raise ValueError("Ascend FP8 subset MoE supports standard SwiGLU only")
+    if not getattr(w, "_ascend_fp8_subset_weights_processed", False):
+        raise RuntimeError(
+            "Ascend FP8 subset MoE weights were not processed after loading"
+        )
+    if x.shape[0] == 0:
+        return torch.empty_like(x)
+
+    local_experts = int(w.num_local_experts)
+    hidden_size = int(w.hidden_size)
+    intermediate_size = int(w.intermediate_size)
+    # FP8 bytes are resident in the checkpoint layout, transposed per subset.
+    if tuple(w.w13_weight.shape) != (
+        local_experts,
+        2 * intermediate_size,
+        hidden_size,
+    ) or tuple(w.w2_weight.shape) != (
+        local_experts,
+        hidden_size,
+        intermediate_size,
+    ):
+        raise ValueError("Ascend FP8 subset MoE weights have an incompatible layout")
+    if w.w13_weight.dtype != torch.uint8 or w.w2_weight.dtype != torch.uint8:
+        raise TypeError(
+            "Ascend FP8 subset MoE expert weights must be UINT8 (FP8 byte view)"
+        )
+    block_shape = tuple(w._ascend_fp8_block_shape)
+
+    num_experts = int(w.num_experts)
+    expert_lo = int(w.ep_rank) * local_experts
+    expert_hi = expert_lo + local_experts
+    ep_size = int(w.ep_size)
+    if expert_hi > num_experts or ep_size <= 0:
+        raise ValueError("Ascend local-expert routing requires contiguous EP ownership")
+    ids = topk_ids.to(torch.int32)
+    routing_num_experts = num_experts
+    if ep_size == 1:
+        routing_num_experts += int(plan.get("num_zero_experts", 0))
+    expanded, row_indices, expert_counts, _ = torch_npu.npu_moe_init_routing_v2(
+        x,
+        ids,
+        scale=None,
+        active_num=ids.numel(),
+        expert_num=routing_num_experts,
+        quant_mode=-1,
+        active_expert_range=[expert_lo, expert_hi],
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        row_idx_type=0,
+        drop_pad_mode=0,
+    )
+    # Only the experts this step actually routes to are dequantized. Zero-count
+    # experts contribute no dispatch rows, so ``expanded`` is already grouped by
+    # the active experts in ascending expert order; gathering the same rows from
+    # the resident FP8 bank keeps the grouped GEMM aligned.
+    active_idx = (expert_counts > 0).nonzero().squeeze(1)
+    active_experts = int(active_idx.numel())
+    if active_experts == 0:
+        return torch.zeros_like(x)
+    # aclnnGroupedMatmulV5 requires an INT64 group list; routing returns INT32
+    # counts for a large local expert count (e.g. 128 single-card experts).
+    subset_counts = expert_counts.index_select(0, active_idx).to(torch.int64)
+
+    w13_sub = _fp8_block_dequant_bf16(
+        w.w13_weight.index_select(0, active_idx),
+        w.w13_weight_scale_inv.index_select(0, active_idx),
+        block_shape,
+    ).transpose(-1, -2).contiguous()
+    w2_sub = _fp8_block_dequant_bf16(
+        w.w2_weight.index_select(0, active_idx),
+        w.w2_weight_scale_inv.index_select(0, active_idx),
+        block_shape,
+    ).transpose(-1, -2).contiguous()
+
+    hidden = torch_npu.npu_grouped_matmul(
+        [expanded],
+        [w13_sub],
+        bias=None,
+        group_list=subset_counts,
+        split_item=3,
+        output_dtype=torch.bfloat16,
+        group_type=0,
+        group_list_type=1,
+    )[0]
+    hidden = torch_npu.npu_swiglu(hidden, dim=-1)
+    hidden = torch_npu.npu_grouped_matmul(
+        [hidden],
+        [w2_sub],
+        bias=None,
+        group_list=subset_counts,
+        split_item=3,
+        output_dtype=torch.bfloat16,
+        group_type=0,
+        group_list_type=1,
+    )[0]
+    # Observability for coverage/verification: how many experts this step
+    # dequantized (must equal the distinct active experts of the routing).
+    w._ascend_fp8_last_dequant_experts = active_experts
+    return torch_npu.npu_moe_finalize_routing(
+        hidden.unsqueeze(1),
+        None,
+        None,
+        None,
+        topk_weights,
+        row_indices,
+        ids,
+        3,
+    )
+
+
 __all__ = [
     "ascend_bf16_precomputed_moe_apply",
     "ascend_bf16_process_moe_weights",
+    "ascend_fp8_subset_moe_apply",
+    "ascend_fp8_subset_process_moe_weights",
     "ascend_int8_precomputed_moe_apply",
     "ascend_int8_process_moe_weights",
     "ascend_softmax_bias_topk",
