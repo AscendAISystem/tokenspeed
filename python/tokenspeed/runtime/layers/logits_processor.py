@@ -1436,8 +1436,15 @@ class LogitsProcessor(nn.Module):
             plan=plan,
         )
         state = self._prepared_dist_argmax_state(logits.dtype)
+        # Keeping the TP-sharded logits is only valid when ``_argmax`` below
+        # runs the cross-rank reduce. On NPU/AMD the CUDA-only state is never
+        # built, yet the portable ``VocabParallelArgmax`` fallback still makes
+        # ``state`` non-None; without this guard the sharded logits would reach
+        # ``_argmax``'s local argmax and pick a per-shard maximum. Gather the
+        # full vocabulary first on non-NVIDIA (mirrors the ``_argmax`` guard).
         if (
             state is not None
+            and current_platform().is_nvidia
             and not self.final_logit_softcapping
             and logits.shape[0] <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
         ):
@@ -1525,8 +1532,14 @@ class LogitsProcessor(nn.Module):
                     )
 
                 argmax_state = self._prepared_dist_argmax_state(logits.dtype)
+                # Same guard as ``_argmax``: the sharded-logits shortcut is
+                # only valid when the caller's argmax reduces across ranks.
+                # On NPU/AMD the portable fallback state is non-None, but
+                # ``_argmax`` runs a local argmax, so it must see the full
+                # vocabulary here instead of a TP shard.
                 if (
                     argmax_state is not None
+                    and current_platform().is_nvidia
                     and not self.final_logit_softcapping
                     and logits.size(0) <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
                 ):
