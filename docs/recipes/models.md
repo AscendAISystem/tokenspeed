@@ -1119,6 +1119,221 @@ tokenspeed serve Qwen/Qwen3-30B-A3B \
   --port 8000
 ```
 
+### Qwen3 MoE / Qwen3.5 / Qwen3-ASR / Qwen3.5-NextN on Ascend NPU
+
+The Ascend path covers the wider Qwen family beyond unquantized Qwen3-0.6B:
+block-wise FP8 Qwen3-MoE checkpoints, the Qwen3.5 generation (dense, quant,
+GDN, vision), the Qwen3-ASR audio tower, and Qwen3.5-NextN MTP speculation.
+All recipes share the Qwen3-0.6B environment (CANN 9.0.0, PyTorch 2.9.0,
+`torch_npu` 2.9.0.post2, Transformers 5.12.0, Triton 3.2.0, Triton-Ascend
+3.2.1, editable `tokenspeed-kernel-npu==0.1.0`) and the same runtime
+constraints: eager prefill + disabled PDL (`--disable-prefill-graph
+--disable-pdl`), `--attention-backend mha`, `--sampling-backend greedy`.
+See the prerequisites below for family-specific caveats that change the flags.
+
+> **Model status on Ascend NPU (this adaptation round)**
+
+| Model | Checkpoint | Status | Verified path |
+|-------|-----------|--------|---------------|
+| Qwen3 dense | Qwen3-0.6B | ✅ verified | bf16, TP1/TP2, prefix cache, ACL Graph, grammar none |
+| Qwen3 MoE | Qwen3-30B-A3B-FP8 | ✅ verified | single-card fp8-resident (software dequant) + 8-card bf16 dequant |
+| Qwen3.5 dense/GDN/vision | Qwen3.5-0.8B | ✅ verified | bf16/nvfp4→bf16, head_dim=256 SDPA fallback |
+| Qwen3-ASR | Qwen3-ASR-0.6B | ✅ verified | real speech (asr_zh/asr_en) transcription: language detect + CER 0.0/0.028 |
+| Qwen3.5-NextN | Qwen3.5-0.8B (MTP) | ✅ verified | MTP speculative decoding |
+| Qwen3.5-MoE | Qwen3.5-MoE-35B-A3B | ✅ component-exempt | MoE root shared with Qwen3-MoE; GDN/quant via Qwen3.5-0.8B |
+| Qwen3-Omni | — | ✅ component-exempt | vision via Qwen3.5, audio via Qwen3-ASR, MoE via Qwen3-MoE; no end-to-end run |
+| Qwen4-Exp / Qwen4-Exp-NextN | Qwen/Qwen3.8-Flash-Next | ⏸ suspended | 360 GB weights exceed single 64 GB card / disk; W33-W37 code retained |
+
+#### Key prerequisites
+
+- **FP8 MoE single-card** (block-wise FP8 checkpoints such as
+  `Qwen3-30B-A3B-FP8`): the NPU has no FP8 hardware operators
+  (`Float8_e4m3fn has not been supported`), so `--quantization fp8` keeps
+  weights resident as uint8 (31 GB) and the runtime software-dequantizes only
+  the active experts per step (W39 path). This path performs a host sync per
+  layer and **requires `--enforce-eager`** (decode ACL Graph capture is
+  impossible); expect a throughput cost (~90 s per 24 tokens on 910B3). The
+  performance-correct solution is a fused Ascend C kernel, tracked separately.
+  Multi-card FP8 MoE uses `--tensor-parallel-size 8 --expert-parallel-size 8`
+  and the loader dequantizes weights to bf16 on CPU at load time (M3 path,
+  ~5 min load), so it does **not** need `--enforce-eager`.
+- **Memory saver** (`--enable-memory-saver --weight-memory-policy cpu_backup`):
+  requires `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` in the
+  environment, otherwise `torch_npu_memory_saver/saver.py` raises a hard
+  `RuntimeError`. The `/v1/rl/release_memory_occupation` and
+  `/v1/rl/resume_memory_occupation` endpoints additionally require
+  `--enable-rl`; without it they return 404 and only register-and-serve
+  (release/resume not exercised) is validated.
+- **head_dim=256 family** (Qwen3.5 / Qwen3.5-MoE / Qwen3.5-NextN / Qwen4-Exp):
+  the NPU fused attention ops support head dimensions 64/128/192 only, so
+  `head_dim=256` runs through the SDPA fallback. Qwen3 (64) / Qwen3-MoE (128)
+  / Qwen3-ASR text (128) use the native mha kernels.
+- **Grammar**: production default is `--grammar-backend none`, which rejects
+  `json_schema`/`json_object`/`regex` constraint requests with HTTP 400
+  (engine message: `not supported when --grammar-backend none`). The xgrammar
+  backend (`tokenspeed-xgrammar`) is importable on NPU and its `torch_native`
+  bitmask path is verified at unit level (L12, json_schema serve returns 200
+  with conforming output); it must be selected explicitly with
+  `--grammar-backend xgrammar`.
+- **Quantization fallback matrix**: NVFP4/MXFP4/MXFP8 and non-block FP8 all
+  fall back to bf16 on NPU (loader config-layer fallback); KV cache quant is
+  not exercised (use `--kv-cache-dtype bfloat16`). FP8 with
+  `weight_block_size=[128,128]` (block-wise) is the one natively-resident
+  path (single card via W39 or multi-card via bf16 dequant).
+
+#### Qwen3-MoE, single card (fp8-resident)
+
+```bash
+ulimit -l unlimited
+source /usr/local/Ascend/cann-9.0.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+
+python -m tokenspeed.cli serve /home/model_weights/Qwen3-30B-A3B-FP8 \
+  --served-model-name qwen3-30b-a3b-fp8 \
+  --device npu \
+  --dtype bfloat16 \
+  --quantization fp8 \
+  --enforce-eager \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --trust-remote-code \
+  --tensor-parallel-size 1 \
+  --world-size 1 \
+  --ep-size 1 \
+  --moe-tp-size 1 \
+  --max-model-len 4096 \
+  --max-num-seqs 1 \
+  --max-total-tokens 512 \
+  --chunked-prefill-size 64 \
+  --gpu-memory-utilization 0.85 \
+  --host 0.0.0.0 \
+  --port 18290
+```
+
+#### Qwen3-MoE, eight cards (bf16 dequant)
+
+```bash
+ulimit -l unlimited
+source /usr/local/Ascend/cann-9.0.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+
+python -m tokenspeed.cli serve /home/model_weights/Qwen3-30B-A3B-FP8 \
+  --served-model-name qwen3-30b-a3b-fp8 \
+  --device npu \
+  --dtype bfloat16 \
+  --quantization fp8 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --disable-kvstore \
+  --trust-remote-code \
+  --tensor-parallel-size 8 \
+  --expert-parallel-size 8 \
+  --moe-tp-size 1 \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.85 \
+  --host 127.0.0.1 \
+  --port 18270
+```
+
+#### Qwen3.5 (dense / quant / GDN / vision)
+
+```bash
+ulimit -l unlimited
+source /usr/local/Ascend/cann-9.0.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+
+python -m tokenspeed.cli serve /home/model_weights/Qwen3.5-0.8B \
+  --served-model-name qwen3.5-0.8b \
+  --device npu \
+  --dtype bfloat16 \
+  --quantization nvfp4 \
+  --kv-cache-dtype bfloat16 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --disable-kvstore \
+  --trust-remote-code \
+  --tensor-parallel-size 1 \
+  --world-size 1 \
+  --ep-size 1 \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.6 \
+  --cudagraph-capture-sizes 1 \
+  --host 0.0.0.0 \
+  --port 18270
+```
+
+`--quantization nvfp4` falls back to bf16 on the loader (drop the flag for a
+pure-bf16 launch). `head_dim=256` selects the SDPA fallback for attention
+automatically. Vision requests pass `image_url` (PNG data URI) in the
+message; the same binary serves text, quant, GDN, and vision with these flags.
+
+#### Qwen3-ASR (audio tower)
+
+```bash
+python -m tokenspeed.cli serve /home/model_weights/Qwen3-ASR-0.6B \
+  --served-model-name qwen3-asr-0.6b \
+  --device npu \
+  --dtype bfloat16 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --disable-kvstore \
+  --trust-remote-code \
+  --tensor-parallel-size 1 \
+  --world-size 1 \
+  --ep-size 1 \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.6 \
+  --cudagraph-capture-sizes 1 \
+  --host 0.0.0.0 \
+  --port 18250
+```
+
+Audio requests use an OpenAI `content` part of type `input_audio` with
+`{'data': <b64-wav>, 'format': 'wav'}`; the gateway's Whisper front-end
+extracts log-Mel features (2 s audio ≈ 26 audio tokens). The audio tower
+(Conv2d downsampling, SinusoidsPositionEmbedding, encoder attention) is
+validated on NPU; **transcription correctness validated (2026-12-09)** — real
+speech (asr_zh/asr_en, 16k/16-bit mono) transcribed via the NPU serve path with
+language detection (Chinese/English) and CER 0.0 / 0.028 against the official
+reference (qwen-asr 0.0.6, same weights, CPU).
+
+#### Qwen3.5-NextN (MTP speculation)
+
+```bash
+python -m tokenspeed.cli serve /home/model_weights/Qwen3.5-0.8B \
+  --served-model-name qwen3.5-nextn-0.8b \
+  --device npu \
+  --dtype bfloat16 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --disable-kvstore \
+  --trust-remote-code \
+  --tensor-parallel-size 1 \
+  --world-size 1 \
+  --ep-size 1 \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.6 \
+  --cudagraph-capture-sizes 1 \
+  --speculative-algorithm MTP \
+  --speculative-num-draft-tokens 3 \
+  --speculative-num-steps 2 \
+  --host 0.0.0.0 \
+  --port 18240
+```
+
 ## LongCat-Flash-Lite
 
 ### LongCat-Flash-Lite on Ascend NPU
