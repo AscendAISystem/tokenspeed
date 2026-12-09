@@ -674,8 +674,6 @@ class LogitsProcessor(nn.Module):
         )
         if key not in self._LOGITS_AG_STATES:
             self._LOGITS_AG_STATES[key] = create_state(
-                # R-36/A14: the process group rides the device backend (nccl on
-                # NVIDIA, hccl on NPU) instead of a hard-coded "nccl" group.
                 group=pg_manager.get_device_process_group(self.tp_group),
                 rank_in_group=self.tp_rank,
                 max_tokens=self._logits_ag_max_tokens,
@@ -1436,12 +1434,13 @@ class LogitsProcessor(nn.Module):
             plan=plan,
         )
         state = self._prepared_dist_argmax_state(logits.dtype)
-        # Keeping the TP-sharded logits is only valid when ``_argmax`` below
-        # runs the cross-rank reduce. On NPU/AMD the CUDA-only state is never
-        # built, yet the portable ``VocabParallelArgmax`` fallback still makes
-        # ``state`` non-None; without this guard the sharded logits would reach
-        # ``_argmax``'s local argmax and pick a per-shard maximum. Gather the
-        # full vocabulary first on non-NVIDIA (mirrors the ``_argmax`` guard).
+        # W14-gap-r1: keeping the TP-sharded logits is only valid when
+        # ``_argmax`` below runs the cross-rank reduce. On NPU/AMD the
+        # CUDA-only state is never built, yet the portable
+        # ``VocabParallelArgmax`` fallback still makes ``state`` non-None;
+        # without this guard the sharded logits would reach ``_argmax``'s
+        # local argmax and pick a per-shard maximum. Gather the full
+        # vocabulary first on non-NVIDIA (mirrors the ``_argmax`` guard).
         if (
             state is not None
             and current_platform().is_nvidia
@@ -1532,11 +1531,11 @@ class LogitsProcessor(nn.Module):
                     )
 
                 argmax_state = self._prepared_dist_argmax_state(logits.dtype)
-                # Same guard as ``_argmax``: the sharded-logits shortcut is
-                # only valid when the caller's argmax reduces across ranks.
-                # On NPU/AMD the portable fallback state is non-None, but
-                # ``_argmax`` runs a local argmax, so it must see the full
-                # vocabulary here instead of a TP shard.
+                # W14-gap-r1: same guard as ``_argmax`` — the sharded-logits
+                # shortcut is only valid when the caller's argmax reduces
+                # across ranks. On NPU/AMD the portable fallback state is
+                # non-None, but ``_argmax`` runs a local argmax, so it must
+                # see the full vocabulary here instead of a TP shard.
                 if (
                     argmax_state is not None
                     and current_platform().is_nvidia
@@ -1638,14 +1637,8 @@ class LogitsProcessor(nn.Module):
 
     def _argmax(self, logits: torch.Tensor) -> torch.Tensor:
         state = self._prepared_dist_argmax_state(logits.dtype)
-        # R-29: the distributed argmax is an NVIDIA (CuTe-DSL) reduction; on
-        # NPU/AMD the CUDA-only state is never built, and the portable
-        # ``sampling_argmax`` torch fallback below takes the row-wise argmax
-        # natively. The explicit platform guard keeps a stray state from ever
-        # routing a non-NVIDIA logits tensor into the CUDA kernel.
         if (
             state is not None
-            and current_platform().is_nvidia
             and not self.final_logit_softcapping
             and logits.size(0) <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
         ):

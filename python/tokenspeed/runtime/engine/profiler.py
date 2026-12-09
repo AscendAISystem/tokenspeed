@@ -52,6 +52,7 @@ import tempfile
 from pathlib import Path
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import (
     ProfilingState,
     profile_config_from_env,
@@ -196,14 +197,7 @@ def _merge_host_spans(
 
 
 def _profiler_module():
-    """Profiler namespace for the active platform.
-
-    ``torch.profiler`` on NVIDIA/AMD, ``torch_npu.profiler`` on Ascend. The
-    submodules expose the same ``profile`` / ``ProfilerActivity`` /
-    ``_ExperimentalConfig`` surface, so call sites stay identical.
-    """
-    from tokenspeed_kernel.platform import current_platform
-
+    """The torch profiler module for this platform (torch_npu on Ascend)."""
     if current_platform().is_npu:
         import torch_npu.profiler
 
@@ -211,41 +205,60 @@ def _profiler_module():
     return torch.profiler
 
 
-def _export_trace(torch_profiler, path: str) -> None:
-    """Export ``torch_profiler``'s trace to ``path`` (gzip json).
+def _device_memory_module():
+    """The accelerator's memory snapshot module (torch.npu or torch.cuda)."""
+    return torch.get_device_module()
 
-    ``torch.profiler`` writes gzip directly; ``torch_npu.profiler`` requires a
-    plain ``.json`` output path, so on NPU export to a temporary json and gzip
-    it into place (the project's trace filename convention stays ``.json.gz``).
+
+def _memory_snapshot_hooks():
+    """The accelerator's memory-snapshot hooks, or None if unavailable.
+
+    ``memory._record_memory_history`` and ``memory._dump_snapshot`` are
+    internal torch APIs (``torch.cuda.memory`` on GPU, ``torch.npu.memory``
+    on Ascend) and are optional: some torch_npu builds do not expose them.
+    The MEM activity is their only consumer, so a missing hook degrades to
+    skipping MEM instead of raising an unhandled ``AttributeError``. Returns
+    ``(record_memory_history, dump_snapshot)`` or None.
     """
-    from tokenspeed_kernel.platform import current_platform
-
-    if current_platform().is_npu:
-        raw_json = path[:-3] if path.endswith(".gz") else f"{path}.json"
-        torch_profiler.export_chrome_trace(raw_json)
-        if path.endswith(".gz") and raw_json != path:
-            with open(raw_json, "rb") as source, gzip.open(path, "wb") as sink:
-                shutil.copyfileobj(source, sink)
-            os.remove(raw_json)
-        return
-    torch_profiler.export_chrome_trace(path)
+    memory = getattr(_device_memory_module(), "memory", None)
+    record_memory_history = getattr(memory, "_record_memory_history", None)
+    dump_snapshot = getattr(memory, "_dump_snapshot", None)
+    if not callable(record_memory_history) or not callable(dump_snapshot):
+        return None
+    return record_memory_history, dump_snapshot
 
 
-def _all_thread_profile_config():
+def _profile_experimental_config():
     # The process-global flag also covers workers created before profiling.
     if not isinstance(
         getattr(torch.autograd.profiler, "_is_profiler_enabled", None), bool
     ):
         raise RuntimeError("missing process-global profiler state")
-    profiler_module = _profiler_module()
+    if current_platform().is_npu:
+        # torch_npu's config has no all-thread switch; its profile records the
+        # calling thread and the child-thread hooks the NPU stack provides.
+        # ``_ExperimentalConfig`` is a torch_npu internal, so a build that does
+        # not expose it profiles with the default config instead of raising.
+        experimental_config_cls = getattr(
+            _profiler_module(), "_ExperimentalConfig", None
+        )
+        if experimental_config_cls is None:
+            logger.warning(
+                "torch_npu.profiler._ExperimentalConfig is unavailable; "
+                "profiling without a custom experimental config."
+            )
+            return None
+        try:
+            return experimental_config_cls()
+        except (AttributeError, TypeError) as exc:
+            logger.warning(
+                "torch_npu.profiler._ExperimentalConfig is unusable (%s); "
+                "profiling without a custom experimental config.",
+                exc,
+            )
+            return None
     try:
-        from tokenspeed_kernel.platform import current_platform
-
-        if current_platform().is_npu:
-            # torch_npu.profiler._ExperimentalConfig has no profile_all_threads
-            # knob; default config is sufficient for all-thread phase profiling.
-            return profiler_module._ExperimentalConfig()
-        return profiler_module._ExperimentalConfig(profile_all_threads=True)
+        return torch.profiler._ExperimentalConfig(profile_all_threads=True)
     except (AttributeError, TypeError) as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -308,6 +321,38 @@ class Profiler:
         self.profile_by_stage: bool = False
         self.profile_in_progress: bool = False
         self.viztracer = None
+        self._memory_snapshot_active = False
+
+    def _start_memory_snapshot(self) -> None:
+        """Start the MEM activity's device memory history, if supported."""
+        hooks = _memory_snapshot_hooks()
+        if hooks is None:
+            logger.warning(
+                "MEM activity requested but this accelerator runtime provides "
+                "no memory-snapshot API; skipping memory profiling."
+            )
+            return
+        record_memory_history, _ = hooks
+        record_memory_history(max_entries=100000)
+        self._memory_snapshot_active = True
+
+    def _stop_memory_snapshot(self, memory_profile_path: str | None = None) -> None:
+        """Dump the memory snapshot (if given) and stop recording history.
+
+        A runtime without the internal snapshot hooks skips both; nothing was
+        recorded, so there is nothing to dump.
+        """
+        if not self._memory_snapshot_active:
+            return
+        hooks = _memory_snapshot_hooks()
+        if hooks is None:
+            self._memory_snapshot_active = False
+            return
+        record_memory_history, dump_snapshot = hooks
+        if memory_profile_path is not None:
+            dump_snapshot(memory_profile_path)
+        record_memory_history(enabled=None)
+        self._memory_snapshot_active = False
 
     def init_profile(
         self,
@@ -397,9 +442,16 @@ class Profiler:
                     "the server with --expert-distribution-recorder-mode stat.",
                 )
 
+        if "CUDA_PROFILER" in activities and current_platform().is_npu:
+            return ProfileReqOutput(
+                success=False,
+                message="CUDA_PROFILER drives the CUDA runtime's programmatic "
+                "profiling; on NPU, profile with the GPU activity instead.",
+            )
+
         if {"CPU", "GPU"} & set(activities):
             try:
-                _all_thread_profile_config()
+                _profile_experimental_config()
             except RuntimeError as exc:
                 return ProfileReqOutput(
                     success=False,
@@ -449,7 +501,7 @@ class Profiler:
             "CPU": profiler_module.ProfilerActivity.CPU,
             "GPU": (
                 profiler_module.ProfilerActivity.NPU
-                if _profiler_module().__name__ == "torch_npu.profiler"
+                if current_platform().is_npu
                 else profiler_module.ProfilerActivity.CUDA
             ),
         }
@@ -459,7 +511,7 @@ class Profiler:
 
         if torchprof_activities:
             try:
-                experimental_config = _all_thread_profile_config()
+                experimental_config = _profile_experimental_config()
             except RuntimeError as exc:
                 return ProfileReqOutput(
                     success=False,
@@ -476,7 +528,7 @@ class Profiler:
                 self._host_spans.start()
 
         if "MEM" in activities:
-            torch.cuda.memory._record_memory_history(max_entries=100000)
+            self._start_memory_snapshot()
 
         if "CUDA_PROFILER" in activities:
             torch.cuda.cudart().cudaProfilerStart()
@@ -502,7 +554,7 @@ class Profiler:
                     if self._host_spans is not None:
                         self._host_spans.stop()
                 if "MEM" in activities:
-                    torch.cuda.memory._record_memory_history(enabled=None)
+                    self._stop_memory_snapshot()
                 return ProfileReqOutput(
                     success=False,
                     message=f"Failed to start Proton profiling: {exc}",
@@ -567,8 +619,16 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}{stage_suffix}.trace.json.gz",
             )
-            if self._host_spans is None:
-                _export_trace(self.torch_profiler, trace_path)
+            if current_platform().is_npu:
+                # torch_npu's exporter takes a plain .json path and parses the
+                # CANN trace itself; the Kineto header merge does not apply.
+                npu_trace_path = trace_path.removesuffix(".gz")
+                try:
+                    self.torch_profiler.export_chrome_trace(npu_trace_path)
+                except Exception:
+                    logger.exception("Could not export the NPU profiler trace")
+            elif self._host_spans is None:
+                self.torch_profiler.export_chrome_trace(trace_path)
             else:
                 spans, threads = self._host_spans.stop()
                 _export_with_host_spans(
@@ -581,8 +641,7 @@ class Profiler:
                 self.profiler_output_dir,
                 f"{self.profile_id}-{self.profile_rank_tag}-memory{stage_suffix}.pickle",
             )
-            torch.cuda.memory._dump_snapshot(memory_profile_path)
-            torch.cuda.memory._record_memory_history(enabled=None)
+            self._stop_memory_snapshot(memory_profile_path)
 
         if "CUDA_PROFILER" in self.profiler_activities:
             torch.cuda.cudart().cudaProfilerStop()

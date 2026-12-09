@@ -95,6 +95,10 @@ Start here:
 For Ascend memory release and graph recovery, see the
 [ACL Graph Memory Saver guide](docs/serving/ascend-memory-saver.md).
 
+For Ascend NPU serving runbooks, see the
+[GPT-OSS-20B](docs/guides/gpt-oss-npu.md) and
+[LongCat-Flash-Lite](docs/guides/longcat-npu.md) guides.
+
 ## Citation
 
 ```bibtex

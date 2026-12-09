@@ -28,13 +28,24 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 
-# Head dims `npu_fused_infer_attention_score` serves on every layout it is
-# asked for here (TND prefill/extend, BSH decode). Anything else (for example
-# Qwen3.5's head_dim 256) fails the op's own 64/128/192 check with 561002, so
-# those shapes fall back to the torch paths below.
-_FIA_HEAD_DIMS = frozenset({64, 128, 192})
-
 _CAUSAL_MASKS: dict[torch.device, torch.Tensor] = {}
+_BAND_MASKS: dict[tuple[torch.device, int], torch.Tensor] = {}
+# FIA v2 sparse-mode masks are the fixed 2048x2048 upper-left band the Ascend
+# kernel reads. A window wider than the mask cannot be represented by it, and
+# a larger mask is not a safe substitute without confirming the kernel's
+# layout contract, so reject instead of indexing past the rows.
+_BAND_MASK_SIZE = 2048
+
+# Known Ascend MHA limits. FIA v2 learnable_sink is the attention sinks
+# carrier: it only accepts a per-query-head BF16 scalar, TND-family layouts,
+# and head_dim <= 128. FIA also has no logit-cap or LSE output. The runtime
+# backend (``MHAAttnBackend``) mirrors these as traits and rejects an
+# unsupported layer before this kernel runs; these constants keep the
+# last-line check for callers that reach the kernel directly.
+_SINK_DTYPE = torch.bfloat16
+_SINK_MAX_HEAD_DIM = 128
+_SUPPORTS_LOGIT_CAP = False
+_SUPPORTS_LSE = False
 
 
 def _causal_mask(device: torch.device) -> torch.Tensor:
@@ -51,6 +62,31 @@ def _causal_mask(device: torch.device) -> torch.Tensor:
     return mask
 
 
+def _band_mask(device: torch.device, window_size: int) -> torch.Tensor:
+    """Causal band mask keeping only the last ``window_size`` keys of a row."""
+    if window_size > _BAND_MASK_SIZE:
+        raise NotImplementedError(
+            "Ascend MHA sliding window needs the FIA v2 band mask, whose fixed "
+            f"size is {_BAND_MASK_SIZE}; got window_size={window_size}. A "
+            "window wider than the mask cannot be represented without leaving "
+            "the kernel's 2048x2048 sparse-mode layout."
+        )
+    if window_size <= 0:
+        raise ValueError(f"window_size must be positive, got {window_size}")
+    key = (device, window_size)
+    mask = _BAND_MASKS.get(key)
+    if mask is None:
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Initialize the Ascend band mask before capture")
+        rows = torch.arange(_BAND_MASK_SIZE, device=device).unsqueeze(1)
+        cols = torch.arange(_BAND_MASK_SIZE, device=device).unsqueeze(0)
+        distance = rows - cols
+        keep = (distance >= 0) & (distance < window_size)
+        mask = ~keep
+        _BAND_MASKS[key] = mask
+    return mask
+
+
 def _scale(q: torch.Tensor, softmax_scale: float | None) -> float:
     return softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(q.shape[-1])
 
@@ -62,14 +98,78 @@ def _check_options(
     sinks: torch.Tensor | None,
     return_lse: bool,
 ) -> None:
-    if window_left >= 0:
-        raise NotImplementedError("Ascend MHA does not support sliding windows")
-    if logit_cap:
+    if not _SUPPORTS_LOGIT_CAP and logit_cap:
         raise NotImplementedError("Ascend MHA does not support logit caps")
-    if sinks is not None:
-        raise NotImplementedError("Ascend MHA does not support attention sinks")
-    if return_lse:
+    if not _SUPPORTS_LSE and return_lse:
         raise NotImplementedError("Ascend MHA does not return LSE")
+    if sinks is not None and sinks.dtype != _SINK_DTYPE:
+        raise NotImplementedError(
+            "Ascend MHA sinks go through FIA v2 learnable_sink, which needs "
+            f"{_SINK_DTYPE}"
+        )
+
+
+def _check_sink_head_dim(q: torch.Tensor, sinks: torch.Tensor | None) -> None:
+    if sinks is not None and q.shape[-1] > _SINK_MAX_HEAD_DIM:
+        raise NotImplementedError(
+            "Ascend MHA learnable_sink needs head_dim <= "
+            f"{_SINK_MAX_HEAD_DIM}, got {q.shape[-1]}"
+        )
+
+
+def _uses_v2(window_left: int, sinks: torch.Tensor | None) -> bool:
+    """FIA v1 has no sink carrier and cannot window a decode; both need v2."""
+    return sinks is not None or window_left >= 0
+
+
+def _window_size(window_left: int) -> int:
+    """Number of keys a sliding-window row keeps, including its own position."""
+    return window_left + 1
+
+
+def _windowed_kv(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    window_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[int], torch.Tensor]:
+    """Crop a paged decode cache to each request's most recent ``window_size`` keys.
+
+    Returns dense packed K/V ``[batch * window_size, kv_heads, head_dim]``, the
+    per-request cumulative KV lengths, and a ``[batch, 1, window_size]`` mask.
+    Requests shorter than the window keep their keys at the front and pad the
+    tail with a duplicate; the mask excludes those padded positions.
+    """
+    batch = cache_seqlens.shape[0]
+    device = k_cache.device
+    page_size = k_cache.shape[1]
+    lengths = cache_seqlens.to(torch.long)
+    start = (lengths - window_size).clamp_min(0)
+    offsets = torch.arange(window_size, device=device, dtype=torch.long)
+    positions = start[:, None] + offsets[None, :]
+    valid = positions < lengths[:, None]
+    safe_positions = positions.clamp_min(0)
+    page_index = page_table.long().gather(
+        1, (safe_positions // page_size).clamp_max(page_table.shape[1] - 1)
+    )
+    page_offset = safe_positions % page_size
+    k = k_cache[page_index, page_offset]
+    v = v_cache[page_index, page_offset]
+    # The padded tail repeats a real key; the mask is what keeps it out of softmax.
+    used = (lengths - start).clamp_max(window_size)
+    tail_index = (used - 1).clamp_min(0)[:, None]
+    gather_index = torch.minimum(offsets[None, :], tail_index)
+    gather_index = gather_index[:, :, None, None].expand(
+        batch, window_size, k_cache.shape[2], k_cache.shape[3]
+    )
+    k = torch.gather(k, 1, gather_index)
+    v = torch.gather(v, 1, gather_index)
+    k = k.reshape(batch * window_size, k_cache.shape[2], k_cache.shape[3])
+    v = v.reshape(batch * window_size, v_cache.shape[2], v_cache.shape[3])
+    kv_cumulative = [window_size * (request + 1) for request in range(batch)]
+    mask = (~valid).unsqueeze(1)
+    return k, v, kv_cumulative, mask
 
 
 # --- head_dim fallbacks ------------------------------------------------------
@@ -80,6 +180,7 @@ def _check_options(
 # ops instead. GQA is handled explicitly, and the decode variant stays on
 # plain matmul + masked softmax because ``scaled_dot_product_attention``
 # launches on a side stream that ACL Graph capture rejects (107025).
+_FIA_HEAD_DIMS = frozenset({64, 128, 192})
 
 
 def _gather_paged_rows(cache: torch.Tensor, page_table_row: torch.Tensor) -> torch.Tensor:
@@ -269,20 +370,48 @@ def mha_prefill(
         sinks=sinks,
         return_lse=return_lse,
     )
+    _check_sink_head_dim(q, sinks)
     if q.shape[-1] not in _FIA_HEAD_DIMS:
+        # W08-gap: FIA rejects head dims outside 64/128/192 (Qwen3.5 uses 256).
         return _mha_prefill_sdpa(q, k, v, cu_seqlens_cpu, softmax_scale)
+    scale = _scale(q, softmax_scale)
     # q/k/v usually arrive as views split out of one fused qkv projection, and
     # the non-paged FIA path rejects non-contiguous inputs.
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
+    if _uses_v2(window_left, sinks):
+        options = {
+            "learnable_sink": sinks,
+            "actual_seq_qlen": cu_seqlens_cpu[1:],
+            "actual_seq_kvlen": cu_seqlens_cpu[1:],
+            "num_query_heads": q.shape[1],
+            "num_key_value_heads": k.shape[1],
+            "softmax_scale": scale,
+            "input_layout": "TND",
+        }
+        if window_left >= 0:
+            window_size = _window_size(window_left)
+            options.update(
+                atten_mask=_band_mask(q.device, window_size),
+                sparse_mode=4,
+                pre_tokens=window_size,
+                next_tokens=0,
+            )
+        else:
+            options.update(atten_mask=_causal_mask(q.device), sparse_mode=2)
+        output, _ = torch_npu.npu_fused_infer_attention_score_v2(q, k, v, **options)
+        return output
     output, _ = torch_npu.npu_fused_infer_attention_score(
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
+        q,
+        k,
+        v,
         atten_mask=_causal_mask(q.device),
         actual_seq_lengths=cu_seqlens_cpu[1:],
         actual_seq_lengths_kv=cu_seqlens_cpu[1:],
         num_heads=q.shape[1],
         num_key_value_heads=k.shape[1],
-        scale=_scale(q, softmax_scale),
+        scale=scale,
         input_layout="TND",
         sparse_mode=2,
     )
@@ -318,9 +447,11 @@ def mha_extend_with_kvcache(
         sinks=sinks,
         return_lse=return_lse,
     )
+    _check_sink_head_dim(q, sinks)
     if q_scale is not None or k_scale is not None or v_scale is not None:
         raise NotImplementedError("Ascend MHA does not support scaled FP8 cache")
     if q.shape[-1] not in _FIA_HEAD_DIMS:
+        # W08-gap: FIA rejects head dims outside 64/128/192 (Qwen3.5 uses 256).
         return _mha_extend_sdpa(
             q,
             cu_seqlens_q,
@@ -331,6 +462,42 @@ def mha_extend_with_kvcache(
             is_causal,
             softmax_scale,
         )
+    if window_left >= 0 and not is_causal:
+        raise NotImplementedError(
+            "Ascend MHA sliding windows need the causal extend path"
+        )
+
+    scale = _scale(q, softmax_scale)
+    if _uses_v2(window_left, sinks):
+        options = {
+            "learnable_sink": sinks,
+            "block_table": page_table,
+            "actual_seq_qlen": cu_seqlens_q[1:],
+            "actual_seq_kvlen": cache_seqlens,
+            "num_query_heads": q.shape[1],
+            "num_key_value_heads": k_cache.shape[2],
+            "softmax_scale": scale,
+            "input_layout": "TND",
+            "block_size": k_cache.shape[1],
+        }
+        if window_left >= 0:
+            # Every query row keeps its own last `window_size` keys; the band
+            # mask trims the paged read without cropping the shared cache.
+            window_size = _window_size(window_left)
+            options.update(
+                atten_mask=_band_mask(q.device, window_size),
+                sparse_mode=4,
+                pre_tokens=window_size,
+                next_tokens=0,
+            )
+        elif is_causal:
+            options.update(atten_mask=_causal_mask(q.device), sparse_mode=3)
+        else:
+            options.update(sparse_mode=0)
+        output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+            q.contiguous(), k_cache.flatten(2), v_cache.flatten(2), **options
+        )
+        return output
 
     output, _ = torch_npu.npu_fused_infer_attention_score(
         q,
@@ -342,7 +509,7 @@ def mha_extend_with_kvcache(
         block_table=page_table,
         num_heads=q.shape[1],
         num_key_value_heads=k_cache.shape[2],
-        scale=_scale(q, softmax_scale),
+        scale=scale,
         input_layout="TND",
         sparse_mode=3 if is_causal else 0,
         block_size=k_cache.shape[1],
@@ -375,12 +542,13 @@ def mha_decode_with_kvcache(
         sinks=sinks,
         return_lse=return_lse,
     )
+    _check_sink_head_dim(q, sinks)
     if q_scale is not None or k_scale is not None or v_scale is not None:
         raise NotImplementedError("Ascend MHA does not support scaled FP8 cache")
     if max_seqlen_q != 1 or q.shape[-1] not in _FIA_HEAD_DIMS:
-        # Compact speculative decode (q_len > 1) or a head dim FIA rejects
-        # (256): the manual grouped fallback applies the causal per-row mask
-        # and is graph-capturable.
+        # W08-gap: compact speculative decode (q_len > 1) or a head dim FIA
+        # rejects (256): the manual grouped fallback applies the causal
+        # per-row mask and is graph-capturable.
         return _mha_decode_fallback(
             q,
             k_cache,
@@ -393,6 +561,54 @@ def mha_decode_with_kvcache(
 
     del max_seqlen_k, enable_pdl
     batch_size = cache_seqlens.shape[0]
+    scale = _scale(q, softmax_scale)
+    if _uses_v2(window_left, sinks):
+        query = q.reshape(batch_size, q.shape[1], q.shape[-1]).contiguous()
+        query_lengths = list(range(1, batch_size + 1))
+        if window_left >= 0:
+            # A decode row sees only the most recent keys. Cropping on the
+            # cache side is exact here (one query per request), whereas FIA's
+            # pre/next_tokens are ignored when Q_S == 1.
+            window_size = _window_size(window_left)
+            keys, values, kv_lengths, atten_mask = _windowed_kv(
+                k_cache, v_cache, page_table, cache_seqlens, window_size
+            )
+            output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                query,
+                keys,
+                values,
+                learnable_sink=sinks,
+                atten_mask=atten_mask,
+                actual_seq_qlen=query_lengths,
+                actual_seq_kvlen=kv_lengths,
+                num_query_heads=q.shape[1],
+                num_key_value_heads=k_cache.shape[2],
+                softmax_scale=scale,
+                input_layout="TND",
+                sparse_mode=0,
+            )
+        else:
+            kv_lengths = (
+                [1] * batch_size
+                if torch.npu.is_current_stream_capturing()
+                else cache_seqlens
+            )
+            output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                query,
+                k_cache.flatten(2),
+                v_cache.flatten(2),
+                learnable_sink=sinks,
+                actual_seq_qlen=query_lengths,
+                actual_seq_kvlen=kv_lengths,
+                block_table=page_table,
+                num_query_heads=q.shape[1],
+                num_key_value_heads=k_cache.shape[2],
+                softmax_scale=scale,
+                input_layout="TND",
+                block_size=k_cache.shape[1],
+            )
+        return output.reshape_as(q)
+
     actual_seq_lengths_kv = (
         [1] * batch_size if torch.npu.is_current_stream_capturing() else cache_seqlens
     )
@@ -404,7 +620,7 @@ def mha_decode_with_kvcache(
         block_table=page_table,
         num_heads=q.shape[1],
         num_key_value_heads=k_cache.shape[2],
-        scale=_scale(q, softmax_scale),
+        scale=scale,
         input_layout="BSH",
         block_size=k_cache.shape[1],
     )

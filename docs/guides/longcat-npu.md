@@ -29,10 +29,13 @@ test/ci_system/install_triton_ascend.sh
 ```
 
 The script installs Transformers 5.12.0, Triton 3.2.0, Triton-Ascend 3.2.1,
-`apache-tvm-ffi==0.1.13`, and installs `tokenspeed-kernel-npu` from this
+`apache-tvm-ffi==0.1.13.post3`, and installs `tokenspeed-kernel-npu` from this
 checkout in editable mode. It also compiles and executes a vector-add kernel
 and a TokenSpeed KV-cache kernel on the visible NPU, so it doubles as an
-installation smoke test.
+installation smoke test. Building `tokenspeed-engine` from source also needs a
+Rust toolchain (`cargo`), CMake, OpenSSL development headers, Python development
+headers, and network access to fetch the pinned xgrammar source; see
+[`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building).
 
 ## Configure the environment
 
@@ -115,6 +118,25 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
+### Low-host-memory / constrained 8-card profile
+
+On a host that cannot reserve the default pinned memory, keep the command
+above and override these flags:
+
+```bash
+  --retraction-snapshot-ratio 0 \
+  --max-model-len 4096 \
+  --max-num-seqs 2 \
+  --max-total-tokens 8192 \
+  --cudagraph-capture-sizes 8 4 2 1 \
+  --gpu-memory-utilization 0.85
+```
+
+`--retraction-snapshot-ratio 0` together with `--disable-kvstore` keeps the
+retraction snapshot empty, so `host_bytes` stays at `0` and the per-rank
+~46.4 GB pinned reservation never happens. Validated: the 8-card TP8/EP8
+server starts and two chat completions return `200`.
+
 ## Troubleshooting
 
 - **torchrun fails to resolve the hostname.** Distributed launches need the
@@ -146,6 +168,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   checkout change. Re-run `test/ci_system/install_triton_ascend.sh` (it
   reinstalls the package in editable mode and recompiles the kernels), then
   re-source `set_env.sh` and restart the server.
+
+- **`ValueError: Model architectures ['LongcatFlashNgramForCausalLM'] are not
+  supported`, even with `--trust-remote-code`.** The installed `tokenspeed`
+  dist-info is stale or came from an older copy, so it carries no
+  `tokenspeed.plugins` entry point and the in-tree `longcat_ngram` plugin is
+  never registered. From the repository root, refresh the metadata with
+  `pip install -e python --no-deps`, then start the server again. Keep the
+  install in sync with the current repo.
 
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.0.0/set_env.sh`), `ASCEND_RT_VISIBLE_DEVICES`

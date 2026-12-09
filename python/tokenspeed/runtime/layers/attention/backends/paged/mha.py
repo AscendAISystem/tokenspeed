@@ -52,7 +52,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.base import (
 from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
     TreeCascadeRows,
 )
-from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
+from tokenspeed.runtime.layers.attention.backends.support import (
+    CudaGraphSupport,
+    TreeSupport,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
 from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
@@ -136,12 +139,33 @@ class MHAAttnBackend(PagedAttentionBackend):
     stale.
     """
 
+    # FIA v1/v2 take per-request KV lengths as a host ``SymInt[]`` list, not a
+    # device tensor, so a replayed ACL-graph decode keeps whatever list was
+    # present at capture. The forward step patches that list before every
+    # replay through ``NPUGraph.update`` (v1: ``actual_seq_lengths_kv``, v2:
+    # ``actual_seq_kvlen``); the window branch keeps its constant cumulative
+    # list and reads the live lengths from the device buffer. Decode graph
+    # stays enabled on NPU.
+    cuda_graph_support: CudaGraphSupport = CudaGraphSupport(
+        decode_graph=True,
+    )
     # Every kernel call site forwards layer.sliding_window_size.
     supports_layer_sliding_window: bool = True
     # Set from the resolved kernel solution in __init__: a token sink reaches
     # only the Triton decode leaf, so a backend pinned to another solution
     # cannot serve one and says so before a layer declares a sink.
     supports_layer_window_sink: bool = False
+
+    # Known Ascend NPU MHA limits, mirrored by
+    # tokenspeed-kernel-npu/ops/mha.py. FIA v2's learnable_sink is the sink
+    # carrier and only accepts a per-head BF16 scalar with head_dim <= 128;
+    # FIA has no logit-cap or LSE output. Declared as backend traits and
+    # checked on the first layer forward so an unsupported model fails with
+    # the layer id instead of a NotImplementedError from inside the kernel.
+    NPU_SINK_DTYPE: torch.dtype = torch.bfloat16
+    NPU_SINK_MAX_HEAD_DIM: int = 128
+    NPU_SUPPORTS_LOGIT_CAP: bool = False
+    NPU_SUPPORTS_LSE: bool = False
 
     @classmethod
     def resolve_kernel_page_size(
@@ -229,6 +253,50 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.decode_schedule_buf: torch.Tensor | None = None
         self._schedule_stale = True
         self._layer_reads_schedule: dict[tuple[int, int], bool] = {}
+
+    def _validate_npu_layer_limits(
+        self,
+        layer: PagedAttention,
+        sinks: torch.Tensor | None,
+        *,
+        return_lse: bool = False,
+    ) -> None:
+        """Reject an Ascend NPU MHA call the torch_npu kernel cannot serve.
+
+        Called at the start of each forward, the earliest place that has both
+        the layer (``logit_cap``) and the sink tensor. The sink dtype/head_dim
+        limits exist only when a sink is present; calls without one keep the
+        previous behavior, where the kernel accepts other dtypes and head
+        dims. The corresponding constants in
+        ``tokenspeed-kernel-npu/ops/mha.py`` remain as the last-line kernel
+        check for callers that bypass this backend.
+        """
+        if not current_platform().is_npu:
+            return
+        layer_id = layer.layer_id
+        if not self.NPU_SUPPORTS_LOGIT_CAP and layer.logit_cap:
+            raise NotImplementedError(
+                f"MHAAttnBackend cannot serve Ascend NPU layer {layer_id}: "
+                f"logit_cap={layer.logit_cap} is not supported by the FIA kernel"
+            )
+        if not self.NPU_SUPPORTS_LSE and return_lse:
+            raise NotImplementedError(
+                f"MHAAttnBackend cannot serve Ascend NPU layer {layer_id}: "
+                "the FIA kernel does not return LSE"
+            )
+        if sinks is None:
+            return
+        if sinks.dtype != self.NPU_SINK_DTYPE:
+            raise NotImplementedError(
+                f"MHAAttnBackend cannot serve Ascend NPU layer {layer_id}: "
+                f"attention sinks need dtype {self.NPU_SINK_DTYPE}, got {sinks.dtype}"
+            )
+        if self.head_dim > self.NPU_SINK_MAX_HEAD_DIM:
+            raise NotImplementedError(
+                f"MHAAttnBackend cannot serve Ascend NPU layer {layer_id}: "
+                f"attention sinks need head_dim <= {self.NPU_SINK_MAX_HEAD_DIM}, "
+                f"got {self.head_dim}"
+            )
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
@@ -545,6 +613,9 @@ class MHAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
+        self._validate_npu_layer_limits(
+            layer, kwargs.get("sinks"), return_lse=kwargs.get("return_lse", False)
+        )
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         metadata = self.forward_decode_metadata
@@ -754,6 +825,9 @@ class MHAAttnBackend(PagedAttentionBackend):
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
         assert k is not None and v is not None
+        self._validate_npu_layer_limits(
+            layer, kwargs.get("sinks"), return_lse=kwargs.get("return_lse", False)
+        )
 
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)

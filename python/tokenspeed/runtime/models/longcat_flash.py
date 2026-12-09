@@ -110,6 +110,26 @@ _LONGCAT_OPTIONAL_MISSING_WEIGHT_SUFFIXES = (
     ".k_scale",
     ".v_scale",
 )
+_LONGCAT_A2_WORKAROUND_WARNED = False
+
+
+def _warn_a2_workaround_unverified(site: str) -> None:
+    """Say once that an A2 compatibility path is running on another generation.
+
+    The workarounds below target the validated Ascend A2 (910B) behavior. On a
+    newer NPU generation we keep the NPU-safe path rather than replaying the
+    generic code, which is untested there, but make the unvalidated assumption
+    visible instead of silent.
+    """
+    global _LONGCAT_A2_WORKAROUND_WARNED
+    if _LONGCAT_A2_WORKAROUND_WARNED:
+        return
+    _LONGCAT_A2_WORKAROUND_WARNED = True
+    _longcat_logger.warning(
+        f"LongCat A2 workaround ({site}) is not validated on Ascend "
+        f"generation {_longcat_platform.generation!r}; keeping the NPU-safe "
+        "path. Re-validate this path on the target generation."
+    )
 
 
 def _ensure_longcat_config(config):
@@ -426,10 +446,12 @@ class _RuntimeLongcatMoE(nn.Module):
         # prefill graph (``_is_breakable_capture_active``) — the eager path
         # still checks; on CUDA the assert is device-side and stays
         # graph-safe.
-        if not (
-            (_get_is_capture_mode() or _is_breakable_capture_active())
-            and _longcat_platform.is_npu
-        ):
+        capture_on_npu = (
+            _get_is_capture_mode() or _is_breakable_capture_active()
+        ) and _longcat_platform.is_npu
+        if capture_on_npu and not _longcat_platform.is_ascend_a2:
+            _warn_a2_workaround_unverified("top-k assert skip under capture")
+        if not capture_on_npu:
             torch._assert_async(
                 (topk_ids < self.experts.num_experts).all(),
                 f"LongCat top-k id at or beyond the {self.experts.num_experts} "
@@ -447,6 +469,8 @@ class _RuntimeLongcatMoE(nn.Module):
         # (the masked-assign lowering calls nonzero, which 910B3 rejects as an
         # inner error under capture); zero the slots with an in-place
         # device-side multiply instead, which is graph-safe.
+        if _longcat_platform.is_npu and not _longcat_platform.is_ascend_a2:
+            _warn_a2_workaround_unverified("masked-assign -> in-place multiply")
         topk_output.topk_ids.mul_(
             zero_expert_mask.logical_not().to(topk_output.topk_ids.dtype)
         )

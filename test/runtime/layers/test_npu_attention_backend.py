@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.model_config import AttentionArch
 from tokenspeed.runtime.layers import layernorm as layernorm_module
@@ -35,6 +36,9 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
 from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
+from tokenspeed.runtime.layers.attention.registration import (
+    validate_attention_backend_name,
+)
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -77,6 +81,23 @@ def test_npu_validates_required_options_without_rewriting_them():
 
 def test_npu_reuses_standard_mha_backend():
     assert _get_backend_cls("mha", AttentionArch.MHA) is MHAAttnBackend
+
+
+@pytest.mark.skipif(not current_platform().is_npu, reason="Ascend backend registry")
+def test_npu_accepts_mla_backend():
+    # 'mla' resolves to MLAAttnBackend, which reaches a torch_npu kernel on
+    # Ascend; rejecting the name at validation time regressed LongCat serving.
+    validate_attention_backend_name("mla", flag="--attention-backend")
+    cls = _get_backend_cls("mla", AttentionArch.MLA)
+    assert cls.__module__ == "tokenspeed.runtime.layers.attention.backends.paged.mla"
+    assert cls.__name__ == "MLAAttnBackend"
+
+
+@pytest.mark.skipif(not current_platform().is_npu, reason="Ascend backend registry")
+def test_npu_rejects_gluon_backend():
+    # 'gluon' has no Ascend kernel, so it must stay rejected.
+    with pytest.raises(ValueError, match="gluon"):
+        validate_attention_backend_name("gluon", flag="--attention-backend")
 
 
 def test_npu_allreduce_rmsnorm_uses_device_process_group(monkeypatch):

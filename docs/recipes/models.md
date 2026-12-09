@@ -1034,7 +1034,7 @@ During validation, upgrading Transformers from 4.51.0 to 5.12.0 also changed
 `huggingface-hub` from 0.36.2 to 1.28.0, `tokenizers` from 0.21.4 to 0.22.2,
 and `hf-xet` from 1.5.1 to 1.6.0. It newly installed `typer==0.27.1`,
 `shellingham==1.5.4`, and `annotated-doc==0.0.5`. The setup also newly installs
-`apache-tvm-ffi==0.1.13` and editable `tokenspeed-kernel-npu==0.1.0`. These are
+`apache-tvm-ffi==0.1.13.post3` and editable `tokenspeed-kernel-npu==0.1.0`. These are
 all Python-environment mutations made during this validation. Use matching
 PyTorch and `torch_npu` builds. From the repository root, install the Ascend
 dependencies, source CANN, and expose the three source packages:
@@ -1072,8 +1072,9 @@ visible NPU. Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the
 default path.
 
 The standard `mha` runtime backend selects the registered Ascend kernels on an
-NPU. It requires eager prefill and disabled PDL, so pass
-`--disable-prefill-graph` and `--disable-pdl` explicitly. Do not pass
+NPU. NPU prefill graphs are unlocked, so enable them when you need them; the
+validated command passes `--disable-prefill-graph` explicitly and keeps PDL
+disabled, so pass `--disable-pdl` explicitly. Do not pass
 `--enforce-eager`, because that also disables the decode ACL Graph. Although the
 graph flags retain their CUDA-oriented names for CLI compatibility, they control
 ACL Graph capture on an NPU. The command above captures decode batches 1, 2,
@@ -1858,6 +1859,169 @@ TORCH_NCCL_BLOCKING_WAIT=1 tokenspeed serve openai/gpt-oss-120b \
 ```
 
 This backend supports at most 1024 prefill or decode tokens per rank.
+
+### GPT-OSS-20B on Ascend NPU
+
+The Ascend path supports GPT-OSS-20B on one or more 910B3 (A2) NPUs. It uses
+the normal TokenSpeed scheduler and paged KV cache. The runtime captures
+fixed-shape decode batches as ACL Graphs; the prefill graph is explicitly
+disabled in this recipe. GPT-OSS attention sinks map to FIA v2
+`learnable_sink`, while sliding-window layers trim the cache to the most recent
+window and full-attention layers keep the full history.
+
+The validated environment is Ascend 910B3 (A2), CANN 9.2.0, PyTorch 2.10.0,
+`torch_npu` 2.10.0, Triton 3.5.0, Triton-Ascend 3.2.2, and Transformers 5.12.0.
+The other Ascend recipes in this repository baseline CANN 9.0.0. Set
+`TOKENSPEED_CANN_ROOT` when CANN is installed outside the default
+`/usr/local/Ascend/cann-9.0.0` path.
+
+From the repository root, install the Ascend dependencies, source CANN, and
+expose the source packages:
+
+```bash
+TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 \
+TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2 \
+test/ci_system/install_triton_ascend.sh
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+```
+
+Set `TOKENSPEED_CANN_ROOT` on the install command as well as when sourcing the
+environment: the script defaults to `/usr/local/Ascend/cann-9.0.0`, so omitting
+it builds against the wrong CANN tree.
+
+Set `TOKENSPEED_NPU_MXFP4_CACHE_DEQUANT=1` to cache the BF16 MXFP4 weight
+expansion on NPU memory; it is off by default, and the 20B model expands to
+roughly 40 GB per device, so enable it only for TP/EP-sharded runs or small
+weights.
+
+The script builds `tokenspeed-engine` from this checkout in editable mode. Do
+not substitute the PyPI `tokenspeed-engine 0.1.1` package: it lacks
+`SharedL2Config`, which the current runtime imports.
+
+A single-card launch:
+
+```bash
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 1 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+Add `--tensor-parallel-size 2 --dense-tp-size 2 --moe-tp-size 2` and expose
+two NPUs for TP2:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 2 \
+  --dense-tp-size 2 \
+  --moe-tp-size 2 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+For expert parallelism over the same two cards, replace the dense and MoE TP
+flags with `--tensor-parallel-size 2 --ep-size 2`:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 2 \
+  --ep-size 2 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+EP8 was validated on eight 910B3 NPUs. The model has 32 experts, so each rank
+owns four:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -m tokenspeed.cli serve openai/gpt-oss-20b \
+  --served-model-name gpt-oss-20b \
+  --device npu \
+  --quantization mxfp4 \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 8 \
+  --ep-size 8 \
+  --moe-tp-size 1 \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --max-model-len 4096 \
+  --chunked-prefill-size 2048 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+Known limitations on 910B3:
+
+- The 910B3 SoC has no native MXFP4 compute. `--quantization mxfp4` loads the
+  checkpoint and dequantizes the dense weights to BF16; results are numerically
+  equivalent, but throughput is lower than native MXFP4 hardware.
+- Only greedy sampling is validated. `--sampling-backend greedy` always
+  performs argmax, so send `temperature=0`. The `ascend_full` sampling path
+  needs the external `flash_ops` package, which is not installed by default.
+- Decode ACL Graph capture works. Before each replay the runtime updates the
+  FIA KV lengths per captured record, so paged decode stays correct across
+  batches.
+- This recipe explicitly passes `--disable-prefill-graph`. Do not pass
+  `--enforce-eager`, because that would also disable the decode ACL Graph.
+  `--disable-pdl` is a hard NPU requirement.
+- FP8 KV cache is not supported: `--kv-cache-dtype fp8` fails in
+  `fused_fp8_set_kv_buffer` with a BiSheng/LLVM compile error
+  (`unsupported datatype for arith::TruncFOp to hfusion`). Keep
+  `--kv-cache-dtype auto`.
+- With `--max-model-len 131072` on one card, the KV cache configuration caps
+  the effective single-request input at about 122,366 tokens (the server logs
+  `max_input=122366`). Raise the KV cache budget for longer prompts.
+- `--all2all-backend deepep` falls back to the backend-neutral HCCL path
+  (`none`) on NPU and logs a one-time warning; DeepEP has no NPU transport.
 
 ## DeepSeek V4.1-Flash
 

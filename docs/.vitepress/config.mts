@@ -42,6 +42,14 @@ export default defineConfig({
         ]
       },
       {
+        text: "Ascend NPU",
+        items: [
+          { text: "GPT-OSS-20B", link: "/guides/gpt-oss-npu" },
+          { text: "LongCat-Flash-Lite", link: "/guides/longcat-npu" },
+          { text: "Operator CI", link: "/npu-operator-ci" }
+        ]
+      },
+      {
         text: "Configuration",
         items: [
           { text: "Server Parameters", link: "/configuration/server" },

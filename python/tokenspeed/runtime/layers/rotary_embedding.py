@@ -313,7 +313,8 @@ def yarn_find_correction_range(
     dim: int,
     base: float = 10000,
     max_position_embeddings: int = 2048,
-) -> tuple[int, int]:
+    truncate: bool = True,
+) -> tuple[float, float]:
     """The YaRN correction range: rotary-dimension bounds for the ramp mask.
 
     Inverts the RoPE frequency formula to find, for each rotation count, the
@@ -334,15 +335,17 @@ def yarn_find_correction_range(
         max_position_embeddings: Original (pre-scaling) maximum position.
 
     Returns:
-        ``(low, high)`` rotary-dimension indices, floor/ceil-rounded and
-        clamped to ``[0, dim - 1]``.
+        ``(low, high)`` rotary-dimension indices, clamped to ``[0, dim - 1]``.
+        When ``truncate`` is True (the historical default) the bounds are
+        floor/ceil-rounded; when False they stay fractional, matching the HF
+        YaRN path for checkpoints that set ``rope_scaling.truncate = false``
+        (e.g. GPT-OSS).
     """
-    low = math.floor(
-        _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
-    )
-    high = math.ceil(
-        _yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings)
-    )
+    low = _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
+    high = _yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings)
+    if truncate:
+        low = math.floor(low)
+        high = math.ceil(high)
     return max(low, 0), min(high, dim - 1)  # Clamp values just in case
 
 
@@ -418,12 +421,14 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         attn_factor: float = 1,
         beta_fast: int = 32,
         beta_slow: int = 1,
+        truncate: bool = True,
     ) -> None:
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
         self.attn_factor = attn_factor
         self.beta_fast = beta_fast
         self.beta_slow = beta_slow
+        self.truncate = truncate
         # Get n-d magnitude scaling corrected for interpolation
         self.mscale = float(yarn_get_mscale(self.scaling_factor) * attn_factor)
         super().__init__(
@@ -443,6 +448,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
             self.rotary_dim,
             self.base,
             self.max_position_embeddings,
+            truncate=self.truncate,
         )
         # Get n-d rotational scaling corrected for extrapolation
         inv_freq_mask = (
@@ -632,6 +638,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.attn_factor = attn_factor
         self.beta_fast = beta_fast
         self.beta_slow = beta_slow
+        # DeepSeek YaRN keeps the historical floor/ceil correction bounds.
+        self.truncate = True
         # Get n-d magnitude scaling corrected for interpolation.
         self.mscale = float(
             yarn_get_mscale(self.scaling_factor, float(mscale))
@@ -667,6 +675,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self.rotary_dim,
             self.base,
             self.max_position_embeddings,
+            truncate=self.truncate,
         )
         # Get n-d rotational scaling corrected for extrapolation
         inv_freq_mask = (
@@ -1081,6 +1090,7 @@ class RopeScaling:
     attn_factor: float = 1
     beta_fast: int = 32
     beta_slow: int = 1
+    truncate: bool = True
     mscale: float = 1
     mscale_all_dim: float = 0
     short_factor: list[float] | None = None
@@ -1253,6 +1263,7 @@ def _build_yarn(
         attn_factor=scaling.attn_factor,
         beta_fast=scaling.beta_fast,
         beta_slow=scaling.beta_slow,
+        truncate=scaling.truncate,
     )
 
 

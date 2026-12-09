@@ -22,7 +22,12 @@ test/ci_system/install_triton_ascend.sh
 The validated stack is CANN 9.0.0, PyTorch 2.9.0, `torch_npu` 2.9.0.post2,
 Transformers 5.12.0, Triton 3.2.0, and Triton-Ascend 3.2.1. The setup script
 records every Python package mutation needed by this Ascend path, including the
-`apache-tvm-ffi==0.1.13` build dependency and editable install of this package.
+`apache-tvm-ffi==0.1.13.post3` build dependency and editable install of this
+package. GPT-OSS validation used a newer stack, CANN 9.2.0 with PyTorch 2.10.0,
+`torch_npu` 2.10.0, and Triton-Ascend 3.2.2; the base stack above stays on CANN
+9.0.0. Request the Triton-Ascend version with
+`TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2`, and see the
+[GPT-OSS NPU guide](../docs/guides/gpt-oss-npu.md) for the full environment.
 
 For the optional Ascend Memory Saver package, PTA requirements and startup
 instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
@@ -115,7 +120,7 @@ to launch TokenSpeed:
 source /usr/local/Ascend/cann-9.0.0/set_env.sh
 
 python -m pip install \
-    "tokenspeed-smg==1.13.0.post20261019" \
+    "tokenspeed-smg==1.16.0.post20261121" \
     "viztracer"
 ```
 

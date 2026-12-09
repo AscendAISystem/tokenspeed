@@ -51,7 +51,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from tokenspeed_engine.scheduler import Cache
 
 from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
 from tokenspeed.runtime.cache.shared_l2.client import JoinedSharedL2Pool
@@ -271,6 +270,10 @@ class SharedL2LoadExecutor:
         self, cache_ops: Sequence, *, prerequisite_stream, fence_stream
     ) -> None:
         """A shared L2 rank has no write-backs or snapshot stores."""
+        # The engine extension owns the cache op classes; import it only when a
+        # plan runs, so importing this executor needs no engine build.
+        from tokenspeed_engine.scheduler import Cache
+
         if any(isinstance(op, Cache.WriteBackOp) for op in cache_ops):
             raise TypeError("a shared L2 rank writes the pool, not a Host L2")
 
@@ -286,6 +289,8 @@ class SharedL2LoadExecutor:
             prerequisite_stream: The stream the plan's page zeroing ran on;
                 the RDMA reads start once it reaches this point.
         """
+        from tokenspeed_engine.scheduler import Cache
+
         op_ids: list[int] = []
         rows: list[tuple[int, int, int]] = []
         for operation in cache_ops:

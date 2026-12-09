@@ -90,6 +90,12 @@ logger = get_colorful_logger(__name__)
 _is_capture_mode = False
 _is_cuda_graph_phase = False
 
+# Set once when an ACL decode graph has no dispatch records to patch. The v1
+# fallback below is kept, but this warning makes a graph that silently reuses
+# capture-time KV lengths visible instead of hiding it behind a plausible run.
+_NPU_GRAPH_EMPTY_RECORDS_WARNED = False
+_NPU_GRAPH_STRICT_ENV = "TOKENSPEED_NPU_GRAPH_STRICT"
+
 
 def get_is_capture_mode() -> bool:
     return _is_capture_mode
@@ -808,6 +814,68 @@ class ForwardStepRunner:
             verify_graph_metadata(
                 self.draft_attn_backend, snapshots["draft"], context=f"draft, {context}"
             )
+
+    def _npu_graph_update_inputs(self, graph, seq_lens: torch.Tensor) -> list[dict]:
+        """Build per-operator update payloads for an ACL decode graph replay.
+
+        The npu-fused attentions take their per-request KV lengths as a host
+        ``list[int]``. ``NPUGraph.update`` matches ``cpu_update_input`` entries
+        to the captured dispatch records one-to-one and then re-issues each
+        recorded operator with the patched host arguments. A single dict is
+        broadcast to every record, so an all-FIA graph would only ever patch
+        the v1 spelling (``actual_seq_lengths_kv``) and leave v2 (attention
+        sink / sliding window, key ``actual_seq_kvlen``) at capture-time
+        ``[1] * batch`` -- every replayed step then attends only the first key.
+
+        We therefore build one payload per record:
+        - FIA v2 with a block table (plain full decode): ``actual_seq_kvlen``.
+        - FIA v2 without a block table (window branch): its kernel crops the
+          cache and passes a constant cumulative window list, so the host
+          sequence length must stay untouched -- send an empty payload.
+        - Everything else (FIA v1, packed MLA, ...): keep the historical
+          ``actual_seq_lengths_kv`` update.
+        """
+        seq_cpu = seq_lens.to("cpu").tolist()
+        global _NPU_GRAPH_EMPTY_RECORDS_WARNED
+        dispatch_mode = getattr(graph, "graph_dispatch_mode", None)
+        records = getattr(dispatch_mode, "graph_dispatch_records", None)
+        if not records:
+            # An empty record list means the captured dispatch could not be
+            # matched, so only the historical v1 payload can be replayed.
+            # A v2 graph (attention sink / sliding window) would then keep the
+            # lengths baked in at capture time on every replay. Warn once by
+            # default; an operator can make the same condition fail closed.
+            if os.environ.get(_NPU_GRAPH_STRICT_ENV) == "1":
+                raise RuntimeError(
+                    "ACL graph dispatch records are empty, so per-step KV "
+                    "lengths cannot be patched for a v2 attention graph "
+                    "(sink/sliding window may reuse the capture-time KV "
+                    f"length). Unset {_NPU_GRAPH_STRICT_ENV}=1 to fall back "
+                    "to the v1 actual_seq_lengths_kv update."
+                )
+            if not _NPU_GRAPH_EMPTY_RECORDS_WARNED:
+                _NPU_GRAPH_EMPTY_RECORDS_WARNED = True
+                logger.warning(
+                    "ACL graph dispatch records are empty; falling back to the "
+                    "v1 actual_seq_lengths_kv update. A v2 attention graph "
+                    "(sink/sliding window) may use the KV length from capture "
+                    f"time on every replay. Set {_NPU_GRAPH_STRICT_ENV}=1 to "
+                    "raise instead."
+                )
+            return [{"actual_seq_lengths_kv": seq_cpu}]
+        updates: list[dict] = []
+        for record in records:
+            name = record.op_cache_entry.__name__
+            if name.startswith("npu_fused_infer_attention_score_v2"):
+                # The window branch drops the paged block table (it gathers a
+                # dense cropped KV); its lengths are a constant window list.
+                if record.kwargs.get("block_table") is not None:
+                    updates.append({"actual_seq_kvlen": seq_cpu})
+                else:
+                    updates.append({})
+            else:
+                updates.append({"actual_seq_lengths_kv": seq_cpu})
+        return updates
 
     def _prepare_request_token_history_graph_inputs(
         self, *, active_bs: int, padded_bs: int
@@ -1595,12 +1663,14 @@ class ForwardStepRunner:
             if self._graph_debug:
                 self._verify_graph_metadata(graph_key)
             if self.device == "npu":
-                # Update callbacks write the inference tensors created at capture.
+                # Patch each recorded attention's host-side KV length before
+                # replay: v1 reads ``actual_seq_lengths_kv`` while v2 (attention
+                # sink / sliding window) reads ``actual_seq_kvlen``.
                 with torch.inference_mode():
                     graph.update(
-                        cpu_update_input=[
-                            {"actual_seq_lengths_kv": seq_lens.to("cpu").tolist()}
-                        ]
+                        cpu_update_input=self._npu_graph_update_inputs(
+                            graph, seq_lens
+                        )
                     )
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
