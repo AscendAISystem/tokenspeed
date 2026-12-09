@@ -1028,8 +1028,9 @@ the normal TokenSpeed scheduler and paged KV cache: prefill runs eagerly, while
 the runtime captures fixed-shape decode batches as ACL Graphs. Aggregate
 serving can schedule prefill and decode work in the same deployment.
 
-The validated environment is CANN 9.0.0, PyTorch 2.9.0, `torch_npu`
-2.9.0.post2, Transformers 5.12.0, Triton 3.2.0, and Triton-Ascend 3.2.1.
+The validated environment is CANN 9.0.0, PyTorch 2.9.0, a self-compiled
+`torch_npu` 2.9.0+git74e6508 (the memory-saver path depends on this git
+build), Transformers 5.12.0, Triton 3.5.0, and Triton-Ascend 3.2.1.
 During validation, upgrading Transformers from 4.51.0 to 5.12.0 also changed
 `huggingface-hub` from 0.36.2 to 1.28.0, `tokenizers` from 0.21.4 to 0.22.2,
 and `hf-xet` from 1.5.1 to 1.6.0. It newly installed `typer==0.27.1`,
@@ -1126,8 +1127,9 @@ The Ascend path covers the wider Qwen family beyond unquantized Qwen3-0.6B:
 block-wise FP8 Qwen3-MoE checkpoints, the Qwen3.5 generation (dense, quant,
 GDN, vision), the Qwen3-ASR audio tower, and Qwen3.5-NextN MTP speculation.
 All recipes share the Qwen3-0.6B environment (CANN 9.0.0, PyTorch 2.9.0,
-`torch_npu` 2.9.0.post2, Transformers 5.12.0, Triton 3.2.0, Triton-Ascend
-3.2.1, editable `tokenspeed-kernel-npu==0.1.0`) and the same runtime
+self-compiled `torch_npu` 2.9.0+git74e6508, Transformers 5.12.0, Triton
+3.5.0, Triton-Ascend 3.2.1, editable `tokenspeed-kernel-npu==0.1.0`) and
+the same runtime
 constraints: eager prefill + disabled PDL (`--disable-prefill-graph
 --disable-pdl`), `--attention-backend mha`, `--sampling-backend greedy`.
 See the prerequisites below for family-specific caveats that change the flags.
@@ -1169,6 +1171,13 @@ See the prerequisites below for family-specific caveats that change the flags.
   the NPU fused attention ops support head dimensions 64/128/192 only, so
   `head_dim=256` runs through the SDPA fallback. Qwen3 (64) / Qwen3-MoE (128)
   / Qwen3-ASR text (128) use the native mha kernels.
+- **Vision (V09)** requires `tokenspeed-smg >= 1.16.0`: the image MRoPE path
+  needs the newer smg build, and older 1.10.x releases reject image requests.
+  The three smg packages are pinned to `1.16.0.post20261121` /
+  `0.5.0.post20261121` / `0.16.0.post20261121` in the validated environment.
+- **Long context**: all Qwen recipes in this round were validated at
+  `--max-model-len 4096`; the 32K tier was implemented but **not** run on
+  NPU (a known gap, tracked separately).
 - **Grammar**: production default is `--grammar-backend none`, which rejects
   `json_schema`/`json_object`/`regex` constraint requests with HTTP 400
   (engine message: `not supported when --grammar-backend none`). The xgrammar
@@ -1348,8 +1357,9 @@ validated
 (`--cudagraph-capture-sizes 128 64 32 16 8 4 2 1`, 8/8 captures succeeded).
 
 The validated environment is the same as the Qwen3-0.6B NPU recipe: CANN
-9.0.0, PyTorch 2.9.0, `torch_npu` 2.9.0.post2, Transformers 5.12.0, Triton
-3.2.0, Triton-Ascend 3.2.1, `apache-tvm-ffi==0.1.13.post3`, and editable
+9.0.0, PyTorch 2.9.0, self-compiled `torch_npu` 2.9.0+git74e6508,
+Transformers 5.12.0, Triton 3.5.0, Triton-Ascend 3.2.1,
+`apache-tvm-ffi==0.1.13.post3`, and editable
 `tokenspeed-kernel-npu==0.1.0`. From the repository root, install the Ascend
 dependencies, source CANN, and expose the three source packages:
 
