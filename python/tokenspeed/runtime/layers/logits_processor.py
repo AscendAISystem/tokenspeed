@@ -1637,8 +1637,14 @@ class LogitsProcessor(nn.Module):
 
     def _argmax(self, logits: torch.Tensor) -> torch.Tensor:
         state = self._prepared_dist_argmax_state(logits.dtype)
+        # R-29: the distributed argmax is an NVIDIA (CuTe-DSL) reduction; on
+        # NPU/AMD the CUDA-only state is never built, and the portable
+        # ``sampling_argmax`` torch fallback below takes the row-wise argmax
+        # natively. The explicit platform guard keeps a stray state from ever
+        # routing a non-NVIDIA logits tensor into the CUDA kernel.
         if (
             state is not None
+            and current_platform().is_nvidia
             and not self.final_logit_softcapping
             and logits.size(0) <= self._LOGITS_DIST_ARGMAX_MAX_TOKENS
         ):
