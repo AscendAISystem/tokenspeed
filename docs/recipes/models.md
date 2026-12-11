@@ -1075,8 +1075,10 @@ default path.
 The standard `mha` runtime backend selects the registered Ascend kernels on an
 NPU. NPU prefill graphs are unlocked, so enable them when you need them; the
 validated command passes `--disable-prefill-graph` explicitly and keeps PDL
-disabled, so pass `--disable-pdl` explicitly. Do not pass
-`--enforce-eager`, because that also disables the decode ACL Graph. Although the
+disabled, so pass `--disable-pdl` explicitly. For this dense bf16 recipe do not
+pass `--enforce-eager`, because that also disables the decode ACL Graph. (It is
+still required by the FP8 MoE single-card path, which cannot capture a decode
+graph, and by the grammar path; see the family prerequisites below.) Although the
 graph flags retain their CUDA-oriented names for CLI compatibility, they control
 ACL Graph capture on an NPU. The command above captures decode batches 1, 2,
 and 4 and was validated with a 16,384-token KV pool. Increase
@@ -1138,7 +1140,7 @@ See the prerequisites below for family-specific caveats that change the flags.
 
 | Model | Checkpoint | Status | Verified path |
 |-------|-----------|--------|---------------|
-| Qwen3 dense | Qwen3-0.6B | ✅ verified | bf16, TP1/TP2, prefix cache, ACL Graph, grammar none |
+| Qwen3 dense | Qwen3-0.6B | ✅ verified | bf16, TP1/TP2, prefix cache, ACL Graph, grammar xgrammar (eager) |
 | Qwen3 MoE | Qwen3-30B-A3B-FP8 | ✅ verified | single-card fp8-resident (software dequant) + 8-card bf16 dequant |
 | Qwen3.5 dense/GDN/vision | Qwen3.5-0.8B | ✅ verified | bf16/nvfp4→bf16, head_dim=256 SDPA fallback |
 | Qwen3-ASR | Qwen3-ASR-0.6B | ✅ verified | real speech (asr_zh/asr_en) transcription: language detect + CER 0.0/0.028 |
@@ -1146,6 +1148,18 @@ See the prerequisites below for family-specific caveats that change the flags.
 | Qwen3.5-MoE | Qwen3.5-MoE-35B-A3B | ✅ component-exempt | MoE root shared with Qwen3-MoE; GDN/quant via Qwen3.5-0.8B |
 | Qwen3-Omni | — | ✅ component-exempt | vision via Qwen3.5, audio via Qwen3-ASR, MoE via Qwen3-MoE; no end-to-end run |
 | Qwen4-Exp / Qwen4-Exp-NextN | Qwen/Qwen3.8-Flash-Next | ⏸ suspended | 360 GB weights exceed single 64 GB card / disk; W33-W37 code retained |
+
+> **A2-only scope**: this round's Qwen NPU adaptation was validated only on
+> Ascend 910B3 (A2). A3/A5 generations are not covered; the platform layer
+> warns when it detects a non-A2 Ascend device, but the Qwen paths themselves
+> make no generation-specific branch and should be treated as unsupported on
+> A3/A5 until separately validated.
+>
+> **Unverified form factors**: Qwen3.5 / Qwen3-ASR / Qwen3.5-NextN were run in
+> this round on a single card only. Multi-card (TP/PP/EP), prefill/decode
+> disaggregation, and true 32K-context inputs are implemented in code but were
+> not integration-tested on NPU and are not covered by the validated paths
+> above.
 
 #### Key prerequisites
 
@@ -1175,16 +1189,19 @@ See the prerequisites below for family-specific caveats that change the flags.
   needs the newer smg build, and older 1.10.x releases reject image requests.
   The three smg packages are pinned to `1.16.0.post20261121` /
   `0.5.0.post20261121` / `0.16.0.post20261121` in the validated environment.
-- **Long context**: all Qwen recipes in this round were validated at
-  `--max-model-len 4096`; the 32K tier was implemented but **not** run on
-  NPU (a known gap, tracked separately).
+- **Long context**: the served `--max-model-len` for the prefix-cache recipe
+  is 32768, but the longest actually-run input in this round was about 4.2K
+  tokens (V03). A true 32K-token input was **not** run on NPU (a known gap,
+  tracked separately).
 - **Grammar**: production default is `--grammar-backend none`, which rejects
   `json_schema`/`json_object`/`regex` constraint requests with HTTP 400
   (engine message: `not supported when --grammar-backend none`). The xgrammar
   backend (`tokenspeed-xgrammar`) is importable on NPU and its `torch_native`
-  bitmask path is verified at unit level (L12, json_schema serve returns 200
-  with conforming output); it must be selected explicitly with
-  `--grammar-backend xgrammar`.
+  bitmask path is verified end-to-end at integration level (V13: json_schema
+  serve returns 200 with conforming output) and at unit level (L12); it must
+  be selected explicitly with `--grammar-backend xgrammar` and, on the eager
+  path, with `--enforce-eager` (the graph-capture combination is not
+  supported).
 - **Quantization fallback matrix**: NVFP4/MXFP4/MXFP8 and non-block FP8 all
   fall back to bf16 on NPU (loader config-layer fallback); KV cache quant is
   not exercised (use `--kv-cache-dtype bfloat16`). FP8 with

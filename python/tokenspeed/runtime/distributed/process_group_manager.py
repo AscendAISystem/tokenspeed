@@ -99,10 +99,15 @@ class ProcessGroupManager:
         self,
         mapping: Mapping,
         distributed_init_method: str = "env://",
-        backend: str = "nccl",
+        backend: str | None = None,
         timeout: int | None = None,
         device_id: "torch.device | None" = None,
     ) -> None:
+        # A14/R-36: when the caller does not name a backend, default to the
+        # platform's device backend (nccl / hccl) instead of a hard-coded
+        # "nccl", so NPU initializes HCCL by default.
+        if backend is None:
+            backend = default_device_backend()
         self._init_world(
             world_size=mapping.world_size,
             rank=mapping.rank,

@@ -622,11 +622,24 @@ class Profiler:
             if current_platform().is_npu:
                 # torch_npu's exporter takes a plain .json path and parses the
                 # CANN trace itself; the Kineto header merge does not apply.
-                npu_trace_path = trace_path.removesuffix(".gz")
-                try:
-                    self.torch_profiler.export_chrome_trace(npu_trace_path)
-                except Exception:
-                    logger.exception("Could not export the NPU profiler trace")
+                # Still stop any active host-span recorder so profiling does
+                # not leak an open span collector after export, and gzip the
+                # plain trace into the project's ``.json.gz`` convention so the
+                # recorded path matches the file on disk.
+                if self._host_spans is not None:
+                    self._host_spans.stop()
+                with tempfile.TemporaryDirectory(
+                    dir=self.profiler_output_dir
+                ) as scratch:
+                    raw = os.path.join(scratch, "trace.json")
+                    try:
+                        self.torch_profiler.export_chrome_trace(raw)
+                        with open(raw, "rb") as source, gzip.open(
+                            trace_path, "wb"
+                        ) as sink:
+                            shutil.copyfileobj(source, sink)
+                    except Exception:
+                        logger.exception("Could not export the NPU profiler trace")
             elif self._host_spans is None:
                 self.torch_profiler.export_chrome_trace(trace_path)
             else:
