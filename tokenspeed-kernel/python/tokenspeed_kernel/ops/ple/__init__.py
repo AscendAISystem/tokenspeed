@@ -168,7 +168,9 @@ def _npu_ple_ngram_ids(
         rows = torch.arange(total, device=device, dtype=torch.long)
         req = rows // uniform_length
         col = rows - req * uniform_length
-        starts = torch.arange(batch_size, device=device, dtype=torch.long) * uniform_length
+        starts = (
+            torch.arange(batch_size, device=device, dtype=torch.long) * uniform_length
+        )
     else:
         total = input_ids.shape[0]
     ids = torch.empty((total, ngram_heads), dtype=torch.long, device=device)
@@ -185,7 +187,14 @@ def _npu_ple_ngram_ids(
     aug_idx = (context_len + col.to(torch.long))[:, None] - left[None, :]
     req_idx = req.to(torch.long)[:, None].expand(total, ngram_size)
     in_init = aug_idx < context_len
-    init_vals = initial.to(torch.long)[req_idx, aug_idx.clamp_min(0)]
+    # Clamp BOTH bounds: ``aug_idx`` can reach ``context_len + (ngram_size - 1)``
+    # for tokens past the carried window, which overruns ``initial``'s dim 1
+    # (size ``context_len``). Those out-of-window rows are discarded by the
+    # ``torch.where(in_init, ...)`` below, so reading a legal in-range row keeps
+    # the semantics while avoiding an out-of-bounds read (CPU IndexError, NPU
+    # IndexCheckKernel assertion / aivec 507035). ``in_init`` rows already lie
+    # in ``[0, context_len - 1]`` so the clamp is a no-op for them.
+    init_vals = initial.to(torch.long)[req_idx, aug_idx.clamp(0, context_len - 1)]
     tok_idx = (starts.to(torch.long)[req_idx] + (aug_idx - context_len)).clamp(
         0, total - 1
     )
@@ -206,8 +215,7 @@ def _npu_ple_ngram_ids(
         sizes = vocab_sizes[head_start:head_end]
         offs = offsets[head_start:head_end]
         blocks.append(
-            torch.remainder(mixed.unsqueeze(-1), sizes.view(1, -1))
-            + offs.view(1, -1)
+            torch.remainder(mixed.unsqueeze(-1), sizes.view(1, -1)) + offs.view(1, -1)
         )
     if blocks:
         ids = torch.cat(blocks, dim=-1)
