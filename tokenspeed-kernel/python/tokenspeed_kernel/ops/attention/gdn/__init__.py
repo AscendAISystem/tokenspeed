@@ -387,9 +387,7 @@ def _torch_gdn_chunk_prefill(
             out[t] = (torch.einsum("hk,hkv->hv", qf[t], hn) * scale).to(out.dtype)
         state[n] = hn
     final_state = (
-        state.transpose(-2, -1).to(initial_state.dtype)
-        if output_final_state
-        else None
+        state.transpose(-2, -1).to(initial_state.dtype) if output_final_state else None
     )
     return GdnChunkPrefillResult(
         out=out.view(batch, total // batch, num_v_heads, head_v),
@@ -616,16 +614,14 @@ def _torch_gdn_decode_step(
         kv_mem = torch.einsum("hk,hkv->hv", k[i, 0].float(), state)
         delta = (v[i, 0].float() - kv_mem) * beta[i, 0][:, None]
         state = state + torch.einsum("hk,hv->hkv", k[i, 0].float(), delta)
-        out[i, 0] = (
-            torch.einsum("hk,hkv->hv", q[i, 0].float(), state) * scale
-        ).to(out.dtype)
+        out[i, 0] = (torch.einsum("hk,hkv->hv", q[i, 0].float(), state) * scale).to(
+            out.dtype
+        )
         current = initial_state.index_select(0, write_idx[i : i + 1])[0]
         write_state = torch.where(
             write_valid[i], state.transpose(-2, -1).to(initial_state.dtype), current
         )
-        initial_state.index_copy_(
-            0, write_idx[i : i + 1], write_state.unsqueeze(0)
-        )
+        initial_state.index_copy_(0, write_idx[i : i + 1], write_state.unsqueeze(0))
     return out
 
 
@@ -702,7 +698,9 @@ def _torch_gdn_decode_mtp(
         torch.zeros_like(initial_state_indices),
     )
     read_valid = initial_state_indices >= 0
-    h0 = initial_state.index_select(0, read_safe).transpose(-2, -1).float()  # [B, HV, K, V]
+    h0 = (
+        initial_state.index_select(0, read_safe).transpose(-2, -1).float()
+    )  # [B, HV, K, V]
     h0 = torch.where(read_valid[:, None, None, None], h0, torch.zeros_like(h0))
 
     out = torch.empty(batch, T, num_v_heads, head_v, dtype=out_dtype, device=v.device)
@@ -720,7 +718,10 @@ def _torch_gdn_decode_mtp(
     if tree_ancestors is not None:
         t_steps = torch.arange(T, device=tree_ancestors.device, dtype=torch.int64)
         below = tree_ancestors & (
-            (torch.ones(1, T, dtype=torch.int64, device=tree_ancestors.device) << t_steps)
+            (
+                torch.ones(1, T, dtype=torch.int64, device=tree_ancestors.device)
+                << t_steps
+            )
             - 1
         )
         # Highest set bit below t is the parent; -1 for a root (T <= 64 and
@@ -745,9 +746,8 @@ def _torch_gdn_decode_mtp(
             if intermediate_states_buffer is not None:
                 # Branch-point states live in the intermediate buffer only.
                 par_idx = torch.where(parent >= 0, parent, torch.zeros_like(parent))
-                gidx = (
-                    par_idx[:, None, None, None, None]
-                    .expand(batch, 1, num_v_heads, head_v, head_k)
+                gidx = par_idx[:, None, None, None, None].expand(
+                    batch, 1, num_v_heads, head_v, head_k
                 )
                 parent_h = (
                     intermediate_states_buffer.gather(1, gidx)[:, 0]
@@ -756,9 +756,8 @@ def _torch_gdn_decode_mtp(
                 )  # [B, HV, K, V]
             else:
                 par_idx = torch.where(parent >= 0, parent, torch.zeros_like(parent))
-                gidx = (
-                    par_idx[:, None, None, None, None]
-                    .expand(batch, 1, num_v_heads, head_k, head_v)
+                gidx = par_idx[:, None, None, None, None].expand(
+                    batch, 1, num_v_heads, head_k, head_v
                 )
                 parent_h = states_after.gather(1, gidx)[:, 0]  # [B, HV, K, V]
             reload_h = torch.where(is_root[:, None, None, None], h0, parent_h)
@@ -785,18 +784,14 @@ def _torch_gdn_decode_mtp(
                 merged = torch.where(
                     write_mask[:, None, None, None], cache_write, current
                 )
-                intermediate_states_buffer.index_copy_(
-                    1, t_idx, merged.unsqueeze(1)
-                )
+                intermediate_states_buffer.index_copy_(1, t_idx, merged.unsqueeze(1))
         if output_state_indices is not None:
             rows = output_state_indices[:, t]  # [B]
             row_valid = rows >= 0
             safe_rows = torch.where(row_valid, rows, torch.zeros_like(rows))
             write_state = h.transpose(-2, -1).to(write_pool.dtype)  # [B, HV, V, K]
             current = write_pool.index_select(0, safe_rows)
-            merged = torch.where(
-                row_valid[:, None, None, None], write_state, current
-            )
+            merged = torch.where(row_valid[:, None, None, None], write_state, current)
             write_pool.index_copy_(0, safe_rows, merged)
 
     if output_state_indices is None and not disable_state_update:

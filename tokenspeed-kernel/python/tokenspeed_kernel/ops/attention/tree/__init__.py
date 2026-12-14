@@ -110,9 +110,7 @@ def tree_window_attention(
     # requested explicitly so the portable Triton leaf (nvidia/amd) is never
     # a fallback candidate here.
     solution = "torch_npu" if current_platform().is_npu else None
-    kernel = select_kernel(
-        "attention", "tree_window", signature, solution=solution
-    )
+    kernel = select_kernel("attention", "tree_window", signature, solution=solution)
     with kernel_scope(
         "attention",
         "tree_window",
@@ -140,7 +138,6 @@ def tree_window_attention(
 
 
 import tokenspeed_kernel.ops.attention.tree.triton  # noqa: E402,F401
-
 
 if current_platform().is_npu:
     from tokenspeed_kernel_npu.ops.tree import (  # noqa: E402

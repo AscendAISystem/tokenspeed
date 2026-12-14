@@ -45,6 +45,7 @@ def _device_module():
     """Accelerator device module (torch.cuda on NVIDIA, torch_npu.npu on NPU)."""
     return torch.get_device_module()
 
+
 # Unset: on wherever the configuration is eligible; "1": required; "0": off.
 DRAFT_GRAPH_OVERLAP_ENV = "TOKENSPEED_DRAFT_GRAPH_OVERLAP"
 

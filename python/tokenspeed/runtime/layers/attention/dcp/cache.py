@@ -40,6 +40,7 @@ def _device_module():
     """Accelerator device module (torch.cuda on NVIDIA, torch_npu.npu on NPU)."""
     return torch.get_device_module()
 
+
 from tokenspeed.runtime.distributed.comm_backend import (
     CommBackend,
     CommWork,

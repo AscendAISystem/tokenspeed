@@ -715,9 +715,9 @@ def _npu_qwen4_exp_qsa_block_topk(
         if limit <= 0:
             continue
         request = int(request_indices[i])
-        block_ids = (
-            page_table[request].unsqueeze(-1) * page_size + offsets
-        ).reshape(-1)[:num_blocks]
+        block_ids = (page_table[request].unsqueeze(-1) * page_size + offsets).reshape(
+            -1
+        )[:num_blocks]
         valid = block_ids[:limit]
         key_rows = keys[valid.to(torch.long)].reshape(-1, head_dim)
         dots = torch.einsum("hd,bd->bh", query[i], key_rows)  # [limit, heads]

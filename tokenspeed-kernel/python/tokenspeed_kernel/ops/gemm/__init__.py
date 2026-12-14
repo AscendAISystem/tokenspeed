@@ -1478,7 +1478,7 @@ def _dequantize_mxfp4_weight_npu(
     )
     values = torch.where(sign == 1, -magnitude, magnitude)
     scale = torch.pow(2.0, weight_scale.to(torch.float32) - 127.0)  # [N, K/32]
-    scale = scale.repeat_interleave(32, dim=-1)                    # [N, K]
+    scale = scale.repeat_interleave(32, dim=-1)  # [N, K]
     return (values * scale).to(torch.bfloat16)
 
 

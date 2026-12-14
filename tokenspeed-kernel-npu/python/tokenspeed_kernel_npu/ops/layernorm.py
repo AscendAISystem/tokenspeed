@@ -148,9 +148,7 @@ def gemma_rmsnorm(
     """
     if residual is None:
         return grouped_gemma_rmsnorm(x, weight, int(x.shape[-1]), eps)
-    x_rows = (
-        x if x.ndim == 2 and x.stride(-1) == 1 else x.reshape(-1, x.shape[-1])
-    )
+    x_rows = x if x.ndim == 2 and x.stride(-1) == 1 else x.reshape(-1, x.shape[-1])
     residual_rows = (
         residual
         if residual.ndim == 2 and residual.stride(-1) == 1

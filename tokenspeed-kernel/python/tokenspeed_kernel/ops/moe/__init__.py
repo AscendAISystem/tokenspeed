@@ -1132,6 +1132,9 @@ def _moe_sigmoid_bias_topk(
 # Routing and expert APIs
 # ===-----------------------------------------------------------------------===#
 
+from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+    moe_finalize_gate_add as _triton_moe_finalize_gate_add,
+)
 from tokenspeed_kernel.ops.moe._triton.bf16 import (  # noqa: E402
     _check_route_tensors as _check_bf16_route_tensors,
 )
@@ -1160,9 +1163,6 @@ from tokenspeed_kernel.ops.moe.sorted_prefill import (  # noqa: E402
     moe_sorted_gate_up,
     prepare_moe_sorted_down_weight,
     warmup_moe_sorted_prefill,
-)
-from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
-    moe_finalize_gate_add as _triton_moe_finalize_gate_add,
 )
 
 
@@ -1227,9 +1227,9 @@ def moe_finalize_gate_add(
     if current_platform().is_npu:
         num_tokens, top_k = expert_weights.shape
         if expanded_idx_to_permuted_idx is None:
-            rows = torch.arange(
-                num_tokens * top_k, device=gemm2_out.device
-            ).view(num_tokens, top_k)
+            rows = torch.arange(num_tokens * top_k, device=gemm2_out.device).view(
+                num_tokens, top_k
+            )
         else:
             rows = expanded_idx_to_permuted_idx.reshape(num_tokens, top_k)
         valid = rows >= 0
@@ -1241,9 +1241,7 @@ def moe_finalize_gate_add(
             .sum(1)
         )
         routed = routed.to(torch.bfloat16)
-        gate = torch.sigmoid(
-            hidden_states.float() @ gate_weight.float().unsqueeze(1)
-        )
+        gate = torch.sigmoid(hidden_states.float() @ gate_weight.float().unsqueeze(1))
         return (routed.float() + gate * shared_output.float()).to(torch.bfloat16)
     return _triton_moe_finalize_gate_add(
         gemm2_out,

@@ -25,13 +25,15 @@ from tokenspeed_kernel.ops.activation.flashinfer import (
 )
 from tokenspeed_kernel.ops.activation.triton import (
     add3,
-    relu2,
 )
 from tokenspeed_kernel.ops.activation.triton import (
     fused_gate_sigmoid_mul_add as triton_fused_gate_sigmoid_mul_add,
 )
-from tokenspeed_kernel.ops.activation.triton import silu_and_mul as triton_silu_and_mul
+from tokenspeed_kernel.ops.activation.triton import (
+    relu2,
+)
 from tokenspeed_kernel.ops.activation.triton import sigmoid_mul as triton_sigmoid_mul
+from tokenspeed_kernel.ops.activation.triton import silu_and_mul as triton_silu_and_mul
 from tokenspeed_kernel.ops.activation.triton import situ_and_mul as triton_situ_and_mul
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import error_fn

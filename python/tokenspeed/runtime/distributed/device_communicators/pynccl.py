@@ -284,9 +284,7 @@ class PyNcclCommunicator:
         )
 
     @contextmanager
-    def change_state(
-        self, enable: bool | None = None, stream: Any | None = None
-    ):
+    def change_state(self, enable: bool | None = None, stream: Any | None = None):
         """
         A context manager to change the state of the communicator.
         """

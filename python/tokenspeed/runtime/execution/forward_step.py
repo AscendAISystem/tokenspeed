@@ -1668,9 +1668,7 @@ class ForwardStepRunner:
                 # sink / sliding window) reads ``actual_seq_kvlen``.
                 with torch.inference_mode():
                     graph.update(
-                        cpu_update_input=self._npu_graph_update_inputs(
-                            graph, seq_lens
-                        )
+                        cpu_update_input=self._npu_graph_update_inputs(graph, seq_lens)
                     )
             query_tokens = (
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req

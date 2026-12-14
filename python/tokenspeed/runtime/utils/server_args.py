@@ -32,8 +32,6 @@ from typing import Literal
 
 from tokenspeed_kernel.platform import current_platform
 
-from tokenspeed.runtime.grammar.base_grammar_backend import xgrammar_available
-
 from tokenspeed.runtime.configs.checkpoints import CheckpointConfig
 from tokenspeed.runtime.configs.numerics import (
     BITWISE_ENVELOPES,
@@ -55,6 +53,7 @@ from tokenspeed.runtime.distributed.mapping import Mapping, _resolve_parallelism
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     validate_server_args as validate_eagle_harness_args,
 )
+from tokenspeed.runtime.grammar.base_grammar_backend import xgrammar_available
 from tokenspeed.runtime.metrics.config import resolve_metrics_options
 from tokenspeed.runtime.moe.dispatch_algorithm import (
     EP_DISPATCH_ALGORITHMS,

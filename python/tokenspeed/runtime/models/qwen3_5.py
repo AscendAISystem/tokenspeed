@@ -1198,9 +1198,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         # per MoE layer, longer than the shared expert takes, so it runs
         # inline there.
         alt_stream = (
-            None
-            if current_platform().is_amd
-            else torch.get_device_module().Stream()
+            None if current_platform().is_amd else torch.get_device_module().Stream()
         )
 
         # Embedding layer

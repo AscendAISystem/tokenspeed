@@ -64,11 +64,12 @@ def _causal_conv1d_core(
     """
     dim, length = x_ext.shape
     width = weight.shape[1]
-    y = torch.zeros(
-        (dim, length - width + 1), dtype=torch.float32, device=x_ext.device
-    )
+    y = torch.zeros((dim, length - width + 1), dtype=torch.float32, device=x_ext.device)
     for tap in range(width):
-        y.add_(x_ext[:, tap : tap + length - width + 1].float() * weight[:, tap : tap + 1].float())
+        y.add_(
+            x_ext[:, tap : tap + length - width + 1].float()
+            * weight[:, tap : tap + 1].float()
+        )
     if bias is not None:
         y.add_(bias.float().unsqueeze(1))
     if activation == "silu":
@@ -117,11 +118,11 @@ def causal_conv1d_prefill(
         if use_init:
             state_b = conv_states[line]
         else:
-            state_b = torch.zeros(
-                (dim, state_len), dtype=x.dtype, device=x.device
-            )
+            state_b = torch.zeros((dim, state_len), dtype=x.dtype, device=x.device)
         x_ext = torch.cat([state_b, x[:, start:end]], dim=1)  # [dim, state_len+seq_len]
-        y_full = _causal_conv1d_core(x_ext, weight, bias, activation)  # [dim, state_len+seq_len-width+1]
+        y_full = _causal_conv1d_core(
+            x_ext, weight, bias, activation
+        )  # [dim, state_len+seq_len-width+1]
         y = y_full[
             :, state_len - (width - 1) : state_len - (width - 1) + seq_len
         ]  # [dim, seq_len]
@@ -182,9 +183,7 @@ def causal_conv1d_prefill_qkv(
         if use_init:
             state_b = conv_states[line]
         else:
-            state_b = torch.zeros(
-                (dim, state_len), dtype=x.dtype, device=x.device
-            )
+            state_b = torch.zeros((dim, state_len), dtype=x.dtype, device=x.device)
         x_ext = torch.cat([state_b, x[:, start:end]], dim=1)
         y_full = _causal_conv1d_core(x_ext, weight, bias, activation)
         y = y_full[

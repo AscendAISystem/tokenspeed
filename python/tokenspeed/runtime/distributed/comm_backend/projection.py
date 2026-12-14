@@ -1004,9 +1004,11 @@ class ProjectionBackend:
         spec = workspace.spec
         size = len(spec.group)
         group = pg_manager.get_device_process_group(spec.group)
-        sms = torch.get_device_module(
-            torch.device(spec.device).type
-        ).get_device_properties(spec.device).multi_processor_count
+        sms = (
+            torch.get_device_module(torch.device(spec.device).type)
+            .get_device_properties(spec.device)
+            .multi_processor_count
+        )
         if (
             spec.kind in ("column", "gather")
             and size in (2, 4, 8, 16)

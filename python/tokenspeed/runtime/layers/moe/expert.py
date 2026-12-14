@@ -570,7 +570,9 @@ class MoELayer(torch.nn.Module):
         # a requested fp8_scale_block_shape it does not declare is unconstrained),
         # then pin the FP8 subset software-dequant apply in its place (scope「注册
         # 落位」= expert.py 选择点).
-        plan_weight_dtype = "unquant" if self._npu_fp8_subset_resident else self._quant_kind
+        plan_weight_dtype = (
+            "unquant" if self._npu_fp8_subset_resident else self._quant_kind
+        )
         self.plan = kernel_moe_plan(
             plan_weight_dtype,
             input_dtype=input_dtype,
@@ -615,6 +617,8 @@ class MoELayer(torch.nn.Module):
         if self._npu_fp8_subset_resident:
             from tokenspeed_kernel_npu.ops.moe import (
                 ascend_fp8_subset_moe_apply as _fp8_subset_apply,
+            )
+            from tokenspeed_kernel_npu.ops.moe import (
                 ascend_fp8_subset_process_moe_weights as _fp8_subset_process,
             )
 

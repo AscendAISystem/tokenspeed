@@ -44,9 +44,9 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
     Rotary,
 )
 from tokenspeed_kernel.ops.embedding import apply_rope, apply_rope_mla
+from tokenspeed_kernel.ops.kvcache import scatter_pa_kv_cache
 from tokenspeed_kernel.ops.kvcache._triton.mxfp8_latent import store_mxfp8_latent
 from tokenspeed_kernel.ops.kvcache.per_token_head import store_latent_per_token_head
-from tokenspeed_kernel.ops.kvcache import scatter_pa_kv_cache
 from tokenspeed_kernel.ops.kvcache.triton import (
     fused_fp8_set_kv_buffer,
     quantize_store_kv_mxfp8,

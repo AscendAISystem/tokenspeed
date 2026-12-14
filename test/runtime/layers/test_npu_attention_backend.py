@@ -35,10 +35,10 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     CacheRuntimeContract,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
-from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
 from tokenspeed.runtime.layers.attention.registration import (
     validate_attention_backend_name,
 )
+from tokenspeed.runtime.layers.attention.registry import _get_backend_cls
 from tokenspeed.runtime.layers.layernorm import RMSNorm
 from tokenspeed.runtime.utils.server_args import ServerArgs
 

@@ -834,9 +834,7 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         # R-31 NPU: monokernels are not migrated; leave every layer on the
         # regular decode path (a no-op, so startup succeeds with
         # --decode-monokernel and decode falls back to per-operator ops).
-        logger.info(
-            "Decode monokernel: not migrated to Ascend; using regular decode"
-        )
+        logger.info("Decode monokernel: not migrated to Ascend; using regular decode")
         return
     layers = model.layers
     if not any(isinstance(layer, MonokernelLayer) for layer in layers):

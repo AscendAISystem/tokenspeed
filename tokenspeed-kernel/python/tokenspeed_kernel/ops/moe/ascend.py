@@ -27,7 +27,6 @@ from tokenspeed_kernel.signature import format_signatures
 
 if current_platform().is_npu:
     import torch_npu
-
     from tokenspeed_kernel_npu.ops.moe import (
         ascend_bf16_precomputed_moe_apply as _moe_apply,
     )
@@ -206,9 +205,7 @@ if current_platform().is_npu:
         scale = torch.exp2(scales.reshape(rows, -1).float() - 127.0).unsqueeze(-1)
         return (values * scale).reshape(*lead, width).to(torch.bfloat16)
 
-    def ascend_composed_process_moe_weights(
-        *, plan: dict, w: torch.nn.Module
-    ) -> None:
+    def ascend_composed_process_moe_weights(*, plan: dict, w: torch.nn.Module) -> None:
         """Decode GPT-OSS experts and put them in grouped-matmul layout."""
         del plan
         if getattr(w, "_ascend_composed_moe_weights_processed", False):
@@ -223,9 +220,7 @@ if current_platform().is_npu:
             w13 = _ascend_composed_dequant_mxfp4(w13, w.w13_weight_scale.data)
             w2 = _ascend_composed_dequant_mxfp4(w2, w.w2_weight_scale.data)
         elif w13.dtype != torch.bfloat16:
-            raise TypeError(
-                "Ascend composed MoE experts must be MXFP4 (uint8) or BF16"
-            )
+            raise TypeError("Ascend composed MoE experts must be MXFP4 (uint8) or BF16")
         if w2.dtype != w13.dtype:
             raise TypeError("Ascend composed MoE expert banks must share a dtype")
         w.w13_weight.data = _ascend_composed_gmm_weight(w13)
@@ -365,7 +360,9 @@ if current_platform().is_npu:
             # sums each rank's true local routes only.
             total_rows = int(out.shape[0])
             active_rows = (row_indices >= 0).sum()
-            keep = (torch.arange(total_rows, device=out.device) < active_rows).unsqueeze(1)
+            keep = (
+                torch.arange(total_rows, device=out.device) < active_rows
+            ).unsqueeze(1)
             out = torch.where(keep, out, torch.zeros_like(out))
             src_to_dst = torch.where(
                 src_to_dst < 0,

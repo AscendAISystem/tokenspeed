@@ -183,7 +183,9 @@ def _windowed_kv(
 _FIA_HEAD_DIMS = frozenset({64, 128, 192})
 
 
-def _gather_paged_rows(cache: torch.Tensor, page_table_row: torch.Tensor) -> torch.Tensor:
+def _gather_paged_rows(
+    cache: torch.Tensor, page_table_row: torch.Tensor
+) -> torch.Tensor:
     """Materialise one request's dense ``[S, num_kv_heads, head_dim]`` rows.
 
     ``cache`` is ``[num_pages, page_size, num_kv_heads, head_dim]`` and
@@ -194,8 +196,7 @@ def _gather_paged_rows(cache: torch.Tensor, page_table_row: torch.Tensor) -> tor
     block_size = cache.shape[1]
     pages = page_table_row.long()
     rows = (
-        pages.unsqueeze(-1) * block_size
-        + torch.arange(block_size, device=cache.device)
+        pages.unsqueeze(-1) * block_size + torch.arange(block_size, device=cache.device)
     ).reshape(-1)
     return cache.flatten(0, 1)[rows]
 
@@ -312,9 +313,9 @@ def _mha_decode_fallback(
     total_rows, num_q_heads, head_dim = q.shape
     batch_size = cache_seqlens.shape[0]
     q_len = max_seqlen_q
-    assert total_rows == batch_size * q_len, (
-        f"decode q rows {total_rows} != batch {batch_size} * q_len {q_len}"
-    )
+    assert (
+        total_rows == batch_size * q_len
+    ), f"decode q rows {total_rows} != batch {batch_size} * q_len {q_len}"
     block_size = k_cache.shape[1]
     num_kv_heads = k_cache.shape[2]
     max_keys = page_table.shape[1] * block_size

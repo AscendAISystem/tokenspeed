@@ -226,7 +226,10 @@ class PLELookup(nn.Module):
         elif offload:
             materialize_ngram_table_on_host(self.ngram_embedding)
         self._compute_device = (
-            torch.device(_device_module().__name__.rsplit(".", 1)[-1], _device_module().current_device())
+            torch.device(
+                _device_module().__name__.rsplit(".", 1)[-1],
+                _device_module().current_device(),
+            )
             if offload
             else self.ngram_embedding.weight.device
         )
@@ -298,7 +301,9 @@ class PLELookup(nn.Module):
         elif ids.device != self.ngram_embedding.weight.device:
             raise ValueError("PLE IDs and device table must be on the same device")
         execution_stream = (
-            _device_module().current_stream(ids.device) if ids.device.type == "cuda" else None
+            _device_module().current_stream(ids.device)
+            if ids.device.type == "cuda"
+            else None
         )
         gathered_ids, local_slice = self._gather_ids(ids, layout)
         completion = None

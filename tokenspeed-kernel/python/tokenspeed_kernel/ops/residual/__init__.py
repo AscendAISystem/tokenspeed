@@ -466,7 +466,9 @@ def _npu_gated_residual_mix(
         mixed = normalized.new_empty((*leading, hidden_size))
         inject = normalized.new_empty((*leading, hc_count)) if has_inject else None
         return mixed, inject
-    projected = _torch.nn.functional.linear(flat, projection_weight)[:, :projection_rows]
+    projected = _torch.nn.functional.linear(flat, projection_weight)[
+        :, :projection_rows
+    ]
     down = projected[:, :lowrank].float() * projection_scale
     activated = (down * _torch.sigmoid(down)).to(projected.dtype)
     if has_inject:

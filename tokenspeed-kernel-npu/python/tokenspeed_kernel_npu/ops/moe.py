@@ -424,7 +424,7 @@ def _fp8_e4m3_bits_to_bf16(u8: torch.Tensor) -> torch.Tensor:
     sub_mant_f = mant.to(torch.float32) / 8.0
     val = torch.where(
         is_sub,
-        sub_mant_f * (2.0 ** -6),
+        sub_mant_f * (2.0**-6),
         mantissa_f * torch.pow(2.0, exp.to(torch.float32) - 7.0),
     )
     val = torch.where(is_nan, torch.full_like(val, float("nan")), val)
@@ -549,16 +549,24 @@ def ascend_fp8_subset_moe_apply(
     # counts for a large local expert count (e.g. 128 single-card experts).
     subset_counts = expert_counts.index_select(0, active_idx).to(torch.int64)
 
-    w13_sub = _fp8_block_dequant_bf16(
-        w.w13_weight.index_select(0, active_idx),
-        w.w13_weight_scale_inv.index_select(0, active_idx),
-        block_shape,
-    ).transpose(-1, -2).contiguous()
-    w2_sub = _fp8_block_dequant_bf16(
-        w.w2_weight.index_select(0, active_idx),
-        w.w2_weight_scale_inv.index_select(0, active_idx),
-        block_shape,
-    ).transpose(-1, -2).contiguous()
+    w13_sub = (
+        _fp8_block_dequant_bf16(
+            w.w13_weight.index_select(0, active_idx),
+            w.w13_weight_scale_inv.index_select(0, active_idx),
+            block_shape,
+        )
+        .transpose(-1, -2)
+        .contiguous()
+    )
+    w2_sub = (
+        _fp8_block_dequant_bf16(
+            w.w2_weight.index_select(0, active_idx),
+            w.w2_weight_scale_inv.index_select(0, active_idx),
+            block_shape,
+        )
+        .transpose(-1, -2)
+        .contiguous()
+    )
 
     hidden = torch_npu.npu_grouped_matmul(
         [expanded],

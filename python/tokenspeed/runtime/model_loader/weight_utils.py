@@ -312,7 +312,6 @@ def npu_fp8_subset_dense_ignored_layers() -> list[str]:
     return list(_NPU_FP8_RESIDENT_DENSE_IGNORED)
 
 
-
 def npu_dequant_block_fp8_weight(
     weight: torch.Tensor, scale_inv: torch.Tensor
 ) -> torch.Tensor:
@@ -330,7 +329,9 @@ def npu_dequant_block_fp8_weight(
         BF16 (the dtype the NPU BF16 MoE/GEMM path consumes).
     """
     if weight.dtype not in _FP8_DTYPES:
-        raise TypeError(f"block-wise FP8 dequant expects an FP8 weight, got {weight.dtype}")
+        raise TypeError(
+            f"block-wise FP8 dequant expects an FP8 weight, got {weight.dtype}"
+        )
     if weight.ndim != 2 or scale_inv.ndim != 2:
         raise ValueError(
             "block-wise FP8 dequant requires a 2-D weight and block scale, got "
@@ -433,7 +434,6 @@ def npu_resident_fp8_weight_stream(
             yield name, npu_dequant_block_fp8_weight(tensor, scale)
             continue
         yield name, tensor
-
 
 
 def get_quant_config(
