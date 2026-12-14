@@ -621,23 +621,37 @@ class Profiler:
             )
             if current_platform().is_npu:
                 # torch_npu's exporter takes a plain .json path and parses the
-                # CANN trace itself; the Kineto header merge does not apply.
-                # Still stop any active host-span recorder so profiling does
-                # not leak an open span collector after export, and gzip the
-                # plain trace into the project's ``.json.gz`` convention so the
-                # recorded path matches the file on disk.
+                # CANN trace itself. The CANN trace has no Kineto
+                # ``baseTimeNanoseconds`` header (measured), so the Kineto
+                # header merge does not apply: the host spans are not merged
+                # into the CANN trace. Still stop any active host-span
+                # recorder so profiling does not leak an open span collector
+                # after export, and gzip the plain trace into the project's
+                # ``.json.gz`` convention so the recorded path matches the
+                # file on disk. The recorder's stop is guarded: an exception
+                # there must not skip the profiler state reset at the end of
+                # stop_profile.
                 if self._host_spans is not None:
-                    self._host_spans.stop()
+                    try:
+                        # Take the return values; the host spans are not
+                        # merged into the CANN trace (no Kineto header).
+                        spans, threads = self._host_spans.stop()
+                    except Exception:
+                        logger.exception("Could not stop the host-span recorder")
                 with tempfile.TemporaryDirectory(
                     dir=self.profiler_output_dir
                 ) as scratch:
                     raw = os.path.join(scratch, "trace.json")
+                    scratch_gz = os.path.join(scratch, "trace.json.gz")
                     try:
                         self.torch_profiler.export_chrome_trace(raw)
                         with open(raw, "rb") as source, gzip.open(
-                            trace_path, "wb"
+                            scratch_gz, "wb"
                         ) as sink:
                             shutil.copyfileobj(source, sink)
+                        # Atomic: only a complete trace replaces the recorded
+                        # path, so a failed export leaves no half-written .gz.
+                        os.replace(scratch_gz, trace_path)
                     except Exception:
                         logger.exception("Could not export the NPU profiler trace")
             elif self._host_spans is None:
