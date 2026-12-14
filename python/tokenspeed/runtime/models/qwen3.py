@@ -308,8 +308,9 @@ class Qwen3ForCausalLM(BaseCausalLM):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        device_module = torch.get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()
 
 
 EntryClass = Qwen3ForCausalLM

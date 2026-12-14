@@ -157,6 +157,21 @@ def apply_kda_output_norm(
         return out
     tokens, width = output_norm.gate.shape
     head_dim = output_norm.weight.shape[0]
+    if current_platform().is_npu:
+        # Ascend torch-composition fallback (R-07): per-head RMSNorm of the
+        # core output, then ``* weight * sigmoid(gate)`` in FP32, rounded once
+        # to the output dtype (matches the Triton kernel's arithmetic).
+        heads = width // head_dim
+        values = out.reshape(tokens, heads, head_dim).float()
+        gates = output_norm.gate.reshape(tokens, heads, head_dim).float()
+        variance = values.pow(2).mean(dim=-1, keepdim=True)
+        normalized = values * torch.rsqrt(variance + output_norm.eps)
+        gated = (
+            normalized
+            * output_norm.weight.float().view(1, 1, head_dim)
+            * torch.sigmoid(gates)
+        )
+        return gated.to(out.dtype).reshape(tokens, width)
     return rmsnorm_gated_sigmoid(
         out.reshape(tokens, width).contiguous(),
         output_norm.gate,

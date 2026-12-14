@@ -24,6 +24,37 @@
 
 """The grammar interface the data plane drives, and the bitmask apply."""
 
+import importlib.util
+
+# xgrammar ships as ``tokenspeed-xgrammar``. It is not CUDA-only: the wheel
+# bundles a torch_native backend that xgrammar's matcher selects when
+# ``logits.device.type == "npu"`` (matcher.py), so NPU runs it through the
+# torch_native path. Availability therefore means "the package is
+# importable", not a platform check. ``--grammar-backend none`` remains a
+# legal explicit opt-out.
+_XGRAMMAR_INSTALL_ERROR = (
+    "grammar backend 'xgrammar' requires the 'tokenspeed-xgrammar' package; "
+    "install it (pip install tokenspeed-xgrammar) or use --grammar-backend none"
+)
+
+
+def xgrammar_available() -> bool:
+    """Whether the xgrammar grammar backend can run on this platform.
+
+    xgrammar is importable on any platform that has ``tokenspeed-xgrammar``
+    installed (NPU included: its matcher selects the torch_native backend
+    for ``logits.device.type == "npu"``). Callers that build grammar
+    settings even when the backend is off (e.g. reasoning usage accounting)
+    use this to degrade gracefully instead of importing xgrammar.
+    """
+    return importlib.util.find_spec("xgrammar") is not None
+
+
+def require_xgrammar() -> None:
+    """Raise a clear error when xgrammar is requested but not installed."""
+    if not xgrammar_available():
+        raise ValueError(_XGRAMMAR_INSTALL_ERROR)
+
 
 class BaseGrammarObject:
     """A request's grammar matcher as the data plane drives it: the bitmask
@@ -40,6 +71,7 @@ def get_apply_vocab_mask_func(grammar_backend: str):
     wired up today; add branches here when new backends are added.
     """
     if grammar_backend == "xgrammar":
+        require_xgrammar()
 
         from xgrammar import apply_token_bitmask_inplace
 

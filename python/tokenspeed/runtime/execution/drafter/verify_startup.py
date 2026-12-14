@@ -148,15 +148,16 @@ def measure_startup_graph(
     if device.type != "cuda":
         raise ValueError("startup graph profiling requires CUDA")
     measurements = []
-    with torch.cuda.device(device):
+    device_module = torch.get_device_module(device.type)
+    with device_module.device(device):
         for index in range(warmup + samples):
             prepare()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             if host_group is not None:
                 torch.distributed.barrier(group=host_group)
             start = perf_counter()
             replay()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             elapsed_ms = (perf_counter() - start) * 1000
             if index >= warmup:
                 measurements.append(elapsed_ms)

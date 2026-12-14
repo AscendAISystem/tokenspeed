@@ -48,6 +48,7 @@ import torch
 from huggingface_hub import HfFileSystem, hf_hub_download, snapshot_download
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from tqdm.auto import tqdm
 
 from tokenspeed.runtime.configs.load_config import LoadConfig
@@ -76,6 +77,27 @@ KV_CACHE_SCALE_SUFFIXES = (
 )
 
 _AUXILIARY_SAFETENSORS_FILES = {"input_scales.safetensors"}
+
+# Quantization schemes with no Ascend (NPU) native kernel. NPU serves bf16
+# weights through the W22-W25 layer/op bf16 fallbacks; those fallbacks only get
+# a chance once the loader stops rejecting the request. When the checkpoint
+# carries no resolvable quant config for the requested scheme (e.g. bf16-native
+# weights served with ``--quantization nvfp4``), the loader degrades to
+# unquantized bf16 instead of failing before the model can build.
+_NPU_BF16_FALLBACK_QUANTS = frozenset(
+    {
+        "nvfp4",
+        "mxfp4",
+        "mxfp8",
+        "mxfp8_nvfp4",
+        "fp8",
+        "fp8_weight_only",
+        "w8a8_fp8",
+        "w8a16_fp8_block",
+        "modelopt_mixed",
+        "inkling2",
+    }
+)
 
 # use system-level temp directory for file locks, so that multiple users
 # can share the same lock without error.
@@ -176,9 +198,247 @@ def with_hf_quant_layers(quant_cfg: dict, hf_quant: dict) -> dict:
     return {**quant_cfg, "quantized_layers": layers}
 
 
+def _npu_bf16_fallback_active(model_config: ModelConfig) -> bool:
+    """Whether NPU should degrade this quantization request to unquantized bf16.
+
+    NVFP4/MXFP4/MXFP8/FP8 have no Ascend kernel; NPU serves bf16 weights
+    through the W22-W25 layer/op bf16 fallbacks. When the checkpoint carries
+    no resolvable quant config for the requested scheme (e.g. bf16-native
+    weights served with ``--quantization nvfp4``), the loader degrades to
+    unquantized bf16 instead of failing before the model can build. GPU/AMD
+    platforms and schemes with native kernels keep their existing behavior.
+    """
+    return (
+        current_platform().is_npu
+        and model_config.quantization in _NPU_BF16_FALLBACK_QUANTS
+    )
+
+
+# FP8 dtypes a block-wise serialized checkpoint may store its weights in. The
+# Ascend (NPU) runtime has no FP8 arithmetic (``Float8_e4m3fn has not been
+# supported``), so the loader dequantizes these to BF16 on the CPU at load
+# time (M3 loader dequant; see workflow_state "MoE fp8 权重替代方法").
+_FP8_DTYPES: tuple[torch.dtype, ...] = (torch.float8_e4m3fn,)
+if hasattr(torch, "float8_e5m2"):
+    _FP8_DTYPES = (*_FP8_DTYPES, torch.float8_e5m2)
+
+
+def _resolve_hf_quant_config(model_config: ModelConfig) -> dict | None:
+    """The checkpoint's ``quantization_config`` (or vision ``text_config`` /
+    ``compression_config``) as a plain dict, as ``get_quant_config`` reads it."""
+    hf_quant_config = getattr(model_config.hf_config, "quantization_config", None)
+    hf_text_config = getattr(model_config.hf_config, "text_config", None)
+    if hf_quant_config is None and hf_text_config is not None:
+        hf_quant_config = getattr(hf_text_config, "quantization_config", None)
+    if hf_quant_config is None:
+        hf_quant_config = getattr(model_config.hf_config, "compression_config", None)
+    return hf_quant_config if isinstance(hf_quant_config, dict) else None
+
+
+def npu_fp8_block_dequant_active(model_config: ModelConfig) -> bool:
+    """Whether NPU must dequantize a block-wise FP8-serialized checkpoint to BF16.
+
+    torch_npu has no FP8 kernels, so a checkpoint that ships block-wise FP8
+    weights (``quant_method`` in the FP8 family with ``weight_block_size`` and
+    a per-block ``weight_scale_inv``) cannot run quantized on NPU. When this
+    returns True the loader builds the model unquantized (BF16) and
+    ``npu_dequant_fp8_weight_stream`` dequantizes every FP8 weight by its
+    block scale on the CPU during the weight stream. GPU/AMD platforms and
+    non-FP8 schemes keep their existing behavior.
+    """
+    if not current_platform().is_npu:
+        return False
+    if model_config.quantization not in _NPU_BF16_FALLBACK_QUANTS:
+        return False
+    hf_quant_config = _resolve_hf_quant_config(model_config)
+    if hf_quant_config is None:
+        return False
+    quant_method = str(hf_quant_config.get("quant_method", "")).lower()
+    if "fp8" not in quant_method or "mxfp8" in quant_method:
+        return False
+    return hf_quant_config.get("weight_block_size") is not None
+
+
+# Dense projections that have no Ascend FP8 kernel and are therefore served
+# BF16 under the single-card FP8-resident path (M2-R2/W39, V05): their FP8
+# weights are dequantized on the CPU at load exactly as the M3/W38 path does.
+# Routed experts are NOT matched: they stay FP8-resident (UINT8) and are
+# software-dequantized per active subset in forward. Qwen3 builds a fused
+# ``qkv_proj`` (checkpoint q/k/v map into it) plus a separate ``o_proj``.
+_NPU_FP8_RESIDENT_DENSE_IGNORED = [
+    r"re:.*\.self_attn\.qkv_proj$",
+    r"re:.*\.self_attn\.o_proj$",
+]
+
+
+def npu_fp8_subset_resident_active(model_config: ModelConfig) -> bool:
+    """Whether NPU single-card keeps a block-wise FP8 checkpoint FP8-resident.
+
+    M2-R2 (W39, V05): the routed-expert FP8 bytes stay resident on the NPU as
+    UINT8 (31G fits one 910B3, the 61G BF16 resident bank does not) and the MoE
+    apply software-dequantizes only the active expert subset per forward step
+    (``ascend_fp8_subset_moe_apply``). When this returns True the loader builds
+    the model with its FP8 quant config resolved — the MoE layer allocates
+    UINT8 expert parameters plus FP32 ``weight_scale_inv`` — while dense q/k/v/o
+    projections are exempted to BF16 and dequantized on the CPU at load.
+
+    This is the single-card counterpart of ``npu_fp8_block_dequant_active``
+    (M3/W38, multi-card V06): the two are mutually exclusive by world size, so
+    M3 keeps its verified multi-card behavior and W39 takes over single card.
+    """
+    if not current_platform().is_npu:
+        return False
+    mapping = getattr(model_config, "mapping", None)
+    world_size = getattr(mapping, "world_size", None)
+    if world_size != 1:
+        return False
+    if model_config.quantization not in _NPU_BF16_FALLBACK_QUANTS:
+        return False
+    hf_quant_config = _resolve_hf_quant_config(model_config)
+    if hf_quant_config is None:
+        return False
+    quant_method = str(hf_quant_config.get("quant_method", "")).lower()
+    if "fp8" not in quant_method or "mxfp8" in quant_method:
+        return False
+    return hf_quant_config.get("weight_block_size") is not None
+
+
+def npu_fp8_subset_dense_ignored_layers() -> list[str]:
+    """Dense ignored-layer patterns for the FP8-resident single-card loader.
+
+    Exposed so the loader's ``get_quant_config`` can extend the checkpoint's
+    ``modules_to_not_convert`` with the dense projections the NPU serves BF16.
+    """
+    return list(_NPU_FP8_RESIDENT_DENSE_IGNORED)
+
+
+def npu_dequant_block_fp8_weight(
+    weight: torch.Tensor, scale_inv: torch.Tensor
+) -> torch.Tensor:
+    """Dequantize one block-wise FP8 weight on the CPU to BF16.
+
+    Args:
+        weight: ``[out, in]`` FP8 weight (E4M3/E5M2) read from the checkpoint.
+        scale_inv: The weight's per-block reciprocal scale ``[ceil(out/bn),
+            ceil(in/bk)]`` (HF ``weight_block_size`` = ``(bn, bk)``), one
+            element per block.
+
+    Returns:
+        ``[out, in]`` BF16 tensor holding ``weight.float() * scale_inv``
+        expanded to the weight's shape, computed in FP32 and rounded once to
+        BF16 (the dtype the NPU BF16 MoE/GEMM path consumes).
+    """
+    if weight.dtype not in _FP8_DTYPES:
+        raise TypeError(
+            f"block-wise FP8 dequant expects an FP8 weight, got {weight.dtype}"
+        )
+    if weight.ndim != 2 or scale_inv.ndim != 2:
+        raise ValueError(
+            "block-wise FP8 dequant requires a 2-D weight and block scale, got "
+            f"weight{tuple(weight.shape)} scale{tuple(scale_inv.shape)}"
+        )
+    out, inn = weight.shape
+    s_out, s_in = scale_inv.shape
+    if s_out == 0 or s_in == 0 or out % s_out or inn % s_in:
+        raise ValueError(
+            f"block scale {tuple(scale_inv.shape)} does not tile weight "
+            f"{tuple(weight.shape)} into equal blocks"
+        )
+    block_n, block_k = out // s_out, inn // s_in
+    scale = scale_inv.to(torch.float32).repeat_interleave(block_n, dim=0)
+    scale = scale.repeat_interleave(block_k, dim=1)
+    return (weight.to(torch.float32) * scale).to(torch.bfloat16)
+
+
+def read_block_scale_inv_map(
+    safetensors_files: Iterable[str], prefix: str = ""
+) -> dict[str, torch.Tensor]:
+    """Read every ``*.weight_scale_inv`` tensor from the checkpoint shards.
+
+    Block-wise FP8 checkpoints ship one small reciprocal block scale per FP8
+    weight (``<weight-name>.weight_scale_inv``). Pre-reading them lets the
+    weight stream dequantize an FP8 weight as soon as it is yielded, whatever
+    the shard/tensor order. Keys are the (prefixed) weight names the stream
+    yields, so a weight looks its scale up by ``name``.
+    """
+    scale_map: dict[str, torch.Tensor] = {}
+    for path in safetensors_files:
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                if key.endswith(".weight_scale_inv"):
+                    # ``...gate_proj.weight_scale_inv`` -> key by the weight
+                    # name ``...gate_proj.weight`` the stream yields.
+                    weight_name = key[: -len("_scale_inv")]
+                    scale_map[prefix + weight_name] = handle.get_tensor(key)
+    return scale_map
+
+
+def npu_dequant_fp8_weight_stream(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    scale_map: dict[str, torch.Tensor],
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Dequantize FP8 weights to BF16 and consume their block scales.
+
+    Runs only for NPU block-wise FP8-serialized checkpoints (see
+    ``npu_fp8_block_dequant_active``). Each FP8 weight that has a
+    ``weight_scale_inv`` sibling is dequantized on the CPU; the scale tensors
+    themselves are consumed (the model builds unquantized BF16, so no
+    parameter receives them). Non-FP8 tensors (embeddings, norms, router gate,
+    already-BF16 weights) pass through unchanged.
+    """
+    for name, tensor in weights:
+        if name.endswith(".weight_scale_inv"):
+            # The dequantized model has no block-scale parameter; the scale is
+            # only read through ``scale_map`` when its weight is consumed.
+            continue
+        scale = scale_map.get(name)
+        if scale is not None and tensor.dtype in _FP8_DTYPES:
+            yield name, npu_dequant_block_fp8_weight(tensor, scale)
+            continue
+        yield name, tensor
+
+
+def _is_npu_fp8_expert_tensor(name: str) -> bool:
+    """Whether ``name`` is a routed-expert weight or scale tensor."""
+    return ".mlp.experts." in name and "_proj.weight" in name
+
+
+def npu_resident_fp8_weight_stream(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    scale_map: dict[str, torch.Tensor],
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Keep routed-expert FP8 weights resident as UINT8; dequantize the rest.
+
+    Runs only for NPU single-card block-wise FP8 checkpoints (see
+    ``npu_fp8_subset_resident_active``). Routed-expert weights
+    (``...mlp.experts.<i>.<proj>.weight``) are yielded as a UINT8 view so they
+    load byte-for-byte into the layer's UINT8 expert parameters and stay
+    FP8-resident; their ``weight_scale_inv`` tensors pass through so they load
+    into the FP32 block-scale parameters. Every other FP8 weight (dense q/k/v/o
+    projections, which the model builds BF16) is dequantized on the CPU by its
+    block scale exactly as the M3/W38 path does, and its scale is consumed.
+    """
+    for name, tensor in weights:
+        if name.endswith(".weight_scale_inv"):
+            if _is_npu_fp8_expert_tensor(name):
+                # The FP8-resident MoE layer owns a block-scale parameter.
+                yield name, tensor
+            continue
+        if _is_npu_fp8_expert_tensor(name) and tensor.dtype in _FP8_DTYPES:
+            # Keep the raw FP8 bytes; ``ascend_fp8_subset_moe_apply`` software-
+            # dequantizes only the active experts per forward step.
+            yield name, tensor.view(torch.uint8)
+            continue
+        scale = scale_map.get(name)
+        if scale is not None and tensor.dtype in _FP8_DTYPES:
+            yield name, npu_dequant_block_fp8_weight(tensor, scale)
+            continue
+        yield name, tensor
+
+
 def get_quant_config(
     model_config: ModelConfig, load_config: LoadConfig
-) -> QuantizationConfig:
+) -> QuantizationConfig | None:
     quant_cls = get_quantization_config(model_config.quantization)
 
     # Read the quantization config from the HF model config, if available.
@@ -208,6 +468,38 @@ def get_quant_config(
                 with open(hf_quant_path, encoding="utf-8") as f:
                     hf_quant = json.load(f).get("quantization", {})
                 hf_quant_config = with_hf_quant_layers(hf_quant_config, hf_quant)
+        if npu_fp8_subset_resident_active(model_config):
+            # M2-R2 loader (W39, single-card V05): the routed experts stay
+            # FP8-resident (UINT8) and are software-dequantized per active
+            # subset in forward, so the model builds with its FP8 config
+            # resolved. Dense q/k/v/o projections have no Ascend FP8 kernel and
+            # are exempted to BF16 (dequantized on the CPU at load by
+            # ``npu_resident_fp8_weight_stream``).
+            quant_config = quant_cls.from_config(hf_quant_config)
+            quant_config.ignored_layers = list(quant_config.ignored_layers) + (
+                npu_fp8_subset_dense_ignored_layers()
+            )
+            logger.warning(
+                f"{model_config.quantization} → FP8-resident (NPU single card): "
+                "routed experts stay FP8 (UINT8) and are software-dequantized "
+                "per active subset (W39 M2-R2 subset dequant); dense q/k/v/o "
+                "served bf16 dequantized at load."
+            )
+            return quant_config
+        if npu_fp8_block_dequant_active(model_config):
+            # M3 loader dequant (W38): a block-wise FP8-serialized checkpoint
+            # has no Ascend kernel (torch_npu has no FP8 arithmetic). Build the
+            # model unquantized (bf16) and let the weight stream dequantize
+            # every FP8 weight by its block weight_scale_inv on the CPU; the
+            # bf16 MoE/dense paths then run. GPU/AMD keep the FP8 config.
+            logger.warning(
+                f"{model_config.quantization} → bf16 dequant (NPU): checkpoint "
+                "ships block-wise FP8 weights (weight_block_size + "
+                "weight_scale_inv), which have no Ascend kernel; serving "
+                "unquantized bf16 weights dequantized at load (W38 M3 loader "
+                "dequant)."
+            )
+            return None
         return quant_cls.from_config(hf_quant_config)
     hf_folder = _json_folder(model_config, load_config)
 
@@ -215,6 +507,17 @@ def get_quant_config(
 
     # If the quantization config is not found, use the default config.
     if not possible_config_filenames:
+        if _npu_bf16_fallback_active(model_config):
+            # Scheme has no Ascend kernel and the checkpoint carries no
+            # quant config to resolve (bf16-native weights); degrade to
+            # unquantized bf16 instead of defaulting into a dynamic
+            # FP8/MXFP4 path that has no NPU kernel.
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): no "
+                "checkpoint quant config found; serving unquantized bf16 "
+                "weights (W22-W25 layer/op bf16 fallbacks apply)."
+            )
+            return None
         return quant_cls()
 
     config_files = glob.glob(os.path.join(hf_folder, "*.json"))
@@ -223,8 +526,23 @@ def get_quant_config(
         f for f in config_files if any(f.endswith(x) for x in possible_config_filenames)
     ]
     if len(quant_config_files) == 0:
+        if _npu_bf16_fallback_active(model_config):
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): no "
+                "checkpoint quant config file found; serving unquantized bf16 "
+                "weights (W22-W25 layer/op bf16 fallbacks apply)."
+            )
+            return None
         raise ValueError(f"Cannot find the config file for {model_config.quantization}")
     if len(quant_config_files) > 1:
+        if _npu_bf16_fallback_active(model_config):
+            logger.warning(
+                f"{model_config.quantization} → bf16 fallback (NPU): multiple "
+                f"checkpoint quant config files found ({quant_config_files}); "
+                "serving unquantized bf16 weights (W22-W25 layer/op bf16 "
+                "fallbacks apply)."
+            )
+            return None
         raise ValueError(
             f"Found multiple config files for {model_config.quantization}: "
             f"{quant_config_files}"
@@ -239,6 +557,14 @@ def get_quant_config(
             producer = config.get("producer", {}).get("name", "modelopt")
             if producer == "modelopt":
                 return quant_cls.from_config(config)
+            elif _npu_bf16_fallback_active(model_config):
+                logger.warning(
+                    f"{model_config.quantization} → bf16 fallback (NPU): "
+                    f"unsupported checkpoint quant producer {producer!r} in "
+                    f"{f}; serving unquantized bf16 weights (W22-W25 layer/op "
+                    "bf16 fallbacks apply)."
+                )
+                return None
             else:
                 raise ValueError(
                     f"Unsupported quantization config"

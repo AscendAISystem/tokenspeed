@@ -26,6 +26,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -285,6 +286,115 @@ def gdn_chunk_prefill_stores_state_checkpoints(
     return True
 
 
+# ===-----------------------------------------------------------------------===#
+# Ascend (NPU) torch-composition fallback (R-06)
+# ===-----------------------------------------------------------------------===#
+#
+# The registered GDN prefill/decode kernels declare NVIDIA/AMD capability, and
+# the Ascend CGDR chunk op (`npu_chunk_gated_delta_rule`) is absent from the
+# deployed torch_npu 2.9.0 build, so kernel selection raises NoKernelFoundError
+# on NPU.  These fallbacks implement the same FLA gated-delta-rule scan in
+# torch composition (correctness first, performance-degraded), keeping the
+# public K-last state contract.  Entry points dispatch here by platform so the
+# CUDA/AMD registration path is untouched.
+
+
+def _gdn_repeat_heads(
+    q: torch.Tensor, k: torch.Tensor, num_v_heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Broadcast q/k query heads to the value-head count the scan expects."""
+    num_q_heads = q.shape[-2]
+    if num_v_heads % num_q_heads:
+        raise ValueError("num_v_heads must be divisible by num_q_heads")
+    groups = num_v_heads // num_q_heads
+    if groups > 1:
+        q = q.repeat_interleave(groups, dim=-2)
+        k = k.repeat_interleave(groups, dim=-2)
+    return q, k
+
+
+def _gdn_l2norm(x: torch.Tensor) -> torch.Tensor:
+    """FLA-style L2 row norm (``x * rsqrt(sum(x^2) + eps)``), matching the
+    portable kernels and the HF reference exactly."""
+    inv_norm = torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + 1e-6)
+    return x * inv_norm
+
+
+def _torch_gdn_chunk_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    scale: float | None,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    qk_l2norm: bool,
+    output_final_state: bool,
+    output_h: bool,
+    state_checkpoints: GdnStateCheckpoints | None,
+) -> GdnChunkPrefillResult:
+    """Ascend fallback for :func:`gdn_chunk_prefill` (torch composition).
+
+    Reproduces the portable Triton chunk scan with the per-token delta rule
+    (``g`` is log space, so ``exp(g_t)`` is the decay):
+
+        h_t = exp(g_t) * h_{t-1} + k_t (x) (beta_t * (v_t - h_{t-1}^T k_t))
+        o_t = scale * h_t^T q_t
+
+    ``initial_state``/``final_state`` stay K-last ``[N, HV, V, K]`` as the
+    shared contract demands; the scan runs in FLA ``[N, HV, K, V]`` layout and
+    transposes back, exactly as the Triton wrapper does.
+    """
+    if output_h:
+        raise NotImplementedError(
+            "GDN prefill intermediate checkpoints (output_h) are not supported "
+            "by the Ascend torch fallback"
+        )
+    if state_checkpoints is not None:
+        raise NotImplementedError(
+            "GDN prefill state checkpoints are not supported by the Ascend "
+            "torch fallback"
+        )
+    batch, total, _, head_k = q.shape
+    num_v_heads, head_v = v.shape[-2], v.shape[-1]
+    num_seqs = cu_seqlens.numel() - 1
+    if scale is None:
+        scale = head_k**-0.5
+    if qk_l2norm:
+        q = _gdn_l2norm(q)
+        k = _gdn_l2norm(k)
+    q, k = _gdn_repeat_heads(q, k, num_v_heads)
+
+    qf = q.reshape(-1, num_v_heads, head_k).float()
+    kf = k.reshape(-1, num_v_heads, head_k).float()
+    vf = v.reshape(-1, num_v_heads, head_v).float()
+    gf = g.reshape(-1, num_v_heads).float()
+    betaf = beta.reshape(-1, num_v_heads).float()
+    # K-last state contract -> FLA [N, HV, K, V].
+    state = initial_state.transpose(-2, -1).float().contiguous()
+    out = torch.empty(total, num_v_heads, head_v, dtype=v.dtype, device=v.device)
+    for n in range(num_seqs):
+        begin, end = int(cu_seqlens[n]), int(cu_seqlens[n + 1])
+        hn = state[n]
+        for t in range(begin, end):
+            decay = torch.exp(gf[t])
+            hn = hn * decay[:, None, None]
+            kv_mem = torch.einsum("hk,hkv->hv", kf[t], hn)
+            delta = (vf[t] - kv_mem) * betaf[t][:, None]
+            hn = hn + torch.einsum("hk,hv->hkv", kf[t], delta)
+            out[t] = (torch.einsum("hk,hkv->hv", qf[t], hn) * scale).to(out.dtype)
+        state[n] = hn
+    final_state = (
+        state.transpose(-2, -1).to(initial_state.dtype) if output_final_state else None
+    )
+    return GdnChunkPrefillResult(
+        out=out.view(batch, total // batch, num_v_heads, head_v),
+        final_state=final_state,
+    )
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -338,6 +448,21 @@ def gdn_chunk_prefill(
     if output_h and state_checkpoints is not None:
         raise ValueError(
             "gdn_chunk_prefill: output_h and state_checkpoints are exclusive"
+        )
+    if current_platform().is_npu:
+        return _torch_gdn_chunk_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+            qk_l2norm=qk_l2norm,
+            output_final_state=output_final_state,
+            output_h=output_h,
+            state_checkpoints=state_checkpoints,
         )
     traits = _chunk_prefill_traits(
         head_dim,
@@ -426,6 +551,258 @@ def _requires_padding_safe_decode(
     return state_dtype == torch.bfloat16 and not output_only and solution is None
 
 
+def _torch_gdn_decode_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: float | None,
+    output_state_indices: torch.Tensor | None,
+    use_qk_l2norm: bool,
+) -> torch.Tensor:
+    """Ascend fallback for :func:`gdn_decode_step` (torch composition).
+
+    Same log-space decay the FlashInfer/FLA kernels use:
+    ``g = -exp(A_log) * softplus(a + dt_bias)``, ``decay = exp(g)``,
+    ``beta = sigmoid(b)``; one in-place delta-rule pool update and output per
+    batch row.  Negative read indices (graph padding) leave that row's output
+    undefined, which callers already ignore.
+    """
+    batch, _, _, head_k = q.shape
+    num_v_heads, head_v = v.shape[-2], v.shape[-1]
+    if scale is None:
+        scale = head_k**-0.5
+    if use_qk_l2norm:
+        q = _gdn_l2norm(q)
+        k = _gdn_l2norm(k)
+    q, k = _gdn_repeat_heads(q, k, num_v_heads)
+    log_decay = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    decay = torch.exp(log_decay)
+    beta = torch.sigmoid(b.float())
+    out = torch.empty(batch, 1, num_v_heads, head_v, dtype=v.dtype, device=v.device)
+    # Decode runs inside an ACL Graph capture, so no host read of a device
+    # tensor is allowed. Reads gather with clamped indices and padded rows
+    # write their current state back (a no-op), staying correct on replay.
+    read_safe = torch.where(
+        initial_state_indices >= 0,
+        initial_state_indices,
+        torch.zeros_like(initial_state_indices),
+    )
+    if output_state_indices is None:
+        write_idx = read_safe
+        write_valid = initial_state_indices >= 0
+    else:
+        write_idx = torch.where(
+            output_state_indices >= 0,
+            output_state_indices,
+            torch.zeros_like(output_state_indices),
+        )
+        write_valid = output_state_indices >= 0
+    for i in range(batch):
+        state = (
+            initial_state.index_select(0, read_safe[i : i + 1])[0]
+            .transpose(-2, -1)
+            .float()
+        )  # [HV, K, V]
+        state = state * decay[i, 0][:, None, None]
+        kv_mem = torch.einsum("hk,hkv->hv", k[i, 0].float(), state)
+        delta = (v[i, 0].float() - kv_mem) * beta[i, 0][:, None]
+        state = state + torch.einsum("hk,hv->hkv", k[i, 0].float(), delta)
+        out[i, 0] = (torch.einsum("hk,hkv->hv", q[i, 0].float(), state) * scale).to(
+            out.dtype
+        )
+        current = initial_state.index_select(0, write_idx[i : i + 1])[0]
+        write_state = torch.where(
+            write_valid[i], state.transpose(-2, -1).to(initial_state.dtype), current
+        )
+        initial_state.index_copy_(0, write_idx[i : i + 1], write_state.unsqueeze(0))
+    return out
+
+
+def _torch_gdn_decode_mtp(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    b: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: float | None,
+    disable_state_update: bool,
+    use_qk_l2norm: bool,
+    intermediate_states_buffer: torch.Tensor | None,
+    output_state_indices: torch.Tensor | None,
+    output_state: torch.Tensor | None,
+    tree_ancestors: torch.Tensor | None,
+    replay_payload: torch.Tensor | None,
+    output_norm,
+) -> torch.Tensor:
+    """Ascend fallback for :func:`gdn_decode_mtp` (torch composition).
+
+    Same FLA sigmoid-gating delta rule as :func:`_torch_gdn_decode_step`,
+    unrolled over ``T`` verify positions with the portable kernel's three
+    state-output mechanisms: per-token ``output_state_indices`` scatter, the
+    ``intermediate_states_buffer`` branch-point cache (draft trees) / every-step
+    cache (chains), and the final write-back when ``disable_state_update`` is
+    False.  Draft trees continue step ``t`` from its latest ancestor in
+    ``tree_ancestors`` instead of step ``t - 1``.  All reads/writes are device
+    ops with clamped indices (graph-capture safe, matching
+    ``_torch_gdn_decode_step``); fp32 accumulation, K-last state pool contract.
+    """
+    if output_norm is not None:
+        raise NotImplementedError(
+            "_torch_gdn_decode_mtp: fused output_norm is never requested on the "
+            "NPU verify scan (_verify_fuses_output_norm=False); refusing to "
+            "guess the gated-norm semantics"
+        )
+    if replay_payload is not None:
+        raise NotImplementedError(
+            "_torch_gdn_decode_mtp: chunked ReplaySSM tree verify (replay_payload "
+            "fill) is not implemented on NPU; the step-by-step draft tree "
+            "(intermediate_states_buffer) is the NPU path"
+        )
+    batch, T, _, head_k = q.shape
+    num_v_heads, head_v = v.shape[-2], v.shape[-1]
+    out_dtype = v.dtype
+    if scale is None:
+        scale = head_k**-0.5
+    if use_qk_l2norm:
+        q = _gdn_l2norm(q)
+        k = _gdn_l2norm(k)
+    q, k = _gdn_repeat_heads(q, k, num_v_heads)
+    q = q.float() * scale
+    k = k.float()
+    v = v.float()
+    a = a.float()
+    b = b.float()
+    A_log = A_log.float()
+    dt_bias = dt_bias.float()
+    log_decay = -A_log.exp() * F.softplus(a + dt_bias)  # [B, T, HV]
+    decay = log_decay.exp()
+    beta = torch.sigmoid(b)
+
+    # Graph-capture-safe reads/writes: clamp negative rows and keep the
+    # original validity to zero invalid contributions (output undefined).
+    read_safe = torch.where(
+        initial_state_indices >= 0,
+        initial_state_indices,
+        torch.zeros_like(initial_state_indices),
+    )
+    read_valid = initial_state_indices >= 0
+    h0 = (
+        initial_state.index_select(0, read_safe).transpose(-2, -1).float()
+    )  # [B, HV, K, V]
+    h0 = torch.where(read_valid[:, None, None, None], h0, torch.zeros_like(h0))
+
+    out = torch.empty(batch, T, num_v_heads, head_v, dtype=out_dtype, device=v.device)
+    write_pool = initial_state if output_state is None else output_state
+
+    # Per-step states after update, used by draft-tree reloads (the portable
+    # kernel reads the parent's per-token output row; the fp32 register cache
+    # keeps the same values without the bf16 round trip).
+    states_after = torch.empty(
+        batch, T, num_v_heads, head_k, head_v, dtype=torch.float32, device=q.device
+    )
+
+    parents = None
+    branch = None
+    if tree_ancestors is not None:
+        t_steps = torch.arange(T, device=tree_ancestors.device, dtype=torch.int64)
+        below = tree_ancestors & (
+            (
+                torch.ones(1, T, dtype=torch.int64, device=tree_ancestors.device)
+                << t_steps
+            )
+            - 1
+        )
+        # Highest set bit below t is the parent; -1 for a root (T <= 64 and
+        # T <= 16 in practice, so float log2 is exact for the bitmask).
+        log2 = torch.floor(torch.log2(below.float()))
+        parents = torch.where(
+            below > 0, log2.long(), torch.full_like(below, -1)
+        )  # [B, T]
+        # A branch point t has some node n > t + 1 whose parent is t.
+        child_gt = (parents[:, None, :] == t_steps[None, :, None]) & (
+            t_steps[None, None, :] > t_steps[None, :, None] + 1
+        )
+        branch = child_gt.any(dim=-1)  # [B, T]
+
+    h = h0
+    for t in range(T):
+        if tree_ancestors is not None:
+            parent = parents[:, t]  # [B]
+            carry = parent == (t - 1)
+            need_reload = ~carry
+            is_root = parent < 0
+            if intermediate_states_buffer is not None:
+                # Branch-point states live in the intermediate buffer only.
+                par_idx = torch.where(parent >= 0, parent, torch.zeros_like(parent))
+                gidx = par_idx[:, None, None, None, None].expand(
+                    batch, 1, num_v_heads, head_v, head_k
+                )
+                parent_h = (
+                    intermediate_states_buffer.gather(1, gidx)[:, 0]
+                    .transpose(-2, -1)
+                    .float()
+                )  # [B, HV, K, V]
+            else:
+                par_idx = torch.where(parent >= 0, parent, torch.zeros_like(parent))
+                gidx = par_idx[:, None, None, None, None].expand(
+                    batch, 1, num_v_heads, head_k, head_v
+                )
+                parent_h = states_after.gather(1, gidx)[:, 0]  # [B, HV, K, V]
+            reload_h = torch.where(is_root[:, None, None, None], h0, parent_h)
+            h = torch.where(need_reload[:, None, None, None], reload_h, h)
+        h = h * decay[:, t][:, :, None, None]
+        kv_mem = torch.einsum("bhk,bhkv->bhv", k[:, t], h)
+        delta = (v[:, t] - kv_mem) * beta[:, t][:, :, None]
+        h = h + torch.einsum("bhk,bhv->bhkv", k[:, t], delta)
+        out[:, t] = torch.einsum("bhk,bhkv->bhv", q[:, t], h).to(out.dtype)
+        states_after[:, t] = h
+
+        if intermediate_states_buffer is not None:
+            # Chains cache every step; trees only branch points.
+            if tree_ancestors is None:
+                write_cache = h.transpose(-2, -1).to(intermediate_states_buffer.dtype)
+                intermediate_states_buffer.index_copy_(
+                    1, torch.tensor([t], device=h.device), write_cache.unsqueeze(1)
+                )
+            else:
+                write_mask = branch[:, t]  # [B]
+                cache_write = h.transpose(-2, -1).to(intermediate_states_buffer.dtype)
+                t_idx = torch.tensor([t], device=h.device)
+                current = intermediate_states_buffer.index_select(1, t_idx)[:, 0]
+                merged = torch.where(
+                    write_mask[:, None, None, None], cache_write, current
+                )
+                intermediate_states_buffer.index_copy_(1, t_idx, merged.unsqueeze(1))
+        if output_state_indices is not None:
+            rows = output_state_indices[:, t]  # [B]
+            row_valid = rows >= 0
+            safe_rows = torch.where(row_valid, rows, torch.zeros_like(rows))
+            write_state = h.transpose(-2, -1).to(write_pool.dtype)  # [B, HV, V, K]
+            current = write_pool.index_select(0, safe_rows)
+            merged = torch.where(row_valid[:, None, None, None], write_state, current)
+            write_pool.index_copy_(0, safe_rows, merged)
+
+    if output_state_indices is None and not disable_state_update:
+        # Write the final state back to the read row (plain decode convention).
+        write_state = h.transpose(-2, -1).to(initial_state.dtype)
+        current = initial_state.index_select(0, read_safe)
+        merged = torch.where(read_valid[:, None, None, None], write_state, current)
+        initial_state.index_copy_(0, read_safe, merged)
+    return out
+
+
 def gdn_decode_step(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -476,6 +853,21 @@ def gdn_decode_step(
         Decode output shaped ``[B, 1, num_v_heads, head_v_dim]`` (q.dtype).
     """
     head_dim = q.shape[-1]
+    if current_platform().is_npu:
+        return _torch_gdn_decode_step(
+            q=q,
+            k=k,
+            v=v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            output_state_indices=output_state_indices,
+            use_qk_l2norm=use_qk_l2norm,
+        )
     signature = _attention_format_signature(q=q, k=k, v=v)
     traits = {
         "head_dim": head_dim,
@@ -898,6 +1290,28 @@ def gdn_decode_mtp(
                     "intermediate_states_buffer exactly when "
                     "gdn_tree_verify_needs_node_states"
                 )
+
+    if current_platform().is_npu:
+        return _torch_gdn_decode_mtp(
+            q=q,
+            k=k,
+            v=v,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            disable_state_update=disable_state_update,
+            use_qk_l2norm=use_qk_l2norm,
+            intermediate_states_buffer=intermediate_states_buffer,
+            output_state_indices=output_state_indices,
+            output_state=output_state,
+            tree_ancestors=tree_ancestors,
+            replay_payload=replay_payload,
+            output_norm=output_norm,
+        )
 
     head_dim = q.shape[-1]
     signature = _attention_format_signature(q=q, k=k, v=v)

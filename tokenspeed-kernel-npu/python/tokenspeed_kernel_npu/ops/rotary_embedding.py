@@ -37,7 +37,9 @@ def apply_rope(
     k_in = k.reshape(k_shape[0], -1) if k.dim() > 2 else k
     # aclnnRopeWithSinCosCache requires a nonempty query even for K-only RoPE.
     native_q = k_in.new_zeros(k_in.shape) if key_only else q_in
-    native_positions = positions
+    # npu_mrope positions must be int64 (AclNN rejects DT_INT32); decode may
+    # hand over int32 positions (e.g. the MTP verify path).
+    native_positions = positions.to(torch.int64)
     cache = cos_sin_cache
     if cache.dtype != native_q.dtype:
         # Select live rows before casting: long-context tables can be hundreds
@@ -45,8 +47,8 @@ def apply_rope(
         # address the selected table and preserve the original cast rounding.
         cache = cache.index_select(0, positions.reshape(-1)).to(native_q.dtype)
         native_positions = torch.arange(
-            positions.numel(), device=positions.device, dtype=positions.dtype
-        ).reshape_as(positions)
+            positions.numel(), device=positions.device, dtype=torch.int64
+        ).reshape_as(native_positions)
     q_out, k_out = torch_npu.npu_mrope(
         native_positions,
         native_q,

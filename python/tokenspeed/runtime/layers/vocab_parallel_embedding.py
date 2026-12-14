@@ -477,12 +477,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         ``self.weight``.
         """
         return (
-            input_.is_cuda
+            input_.device.type == "cuda"
             and type(self.quant_method) is UnquantizedEmbeddingMethod
             # The gather kernel's dtypes (no FP8) and its unit-column-stride reads.
             and self.weight.dtype in _FUSED_GATHER_DTYPES
             and self.weight.stride(-1) == 1
-            and self.weight.is_cuda
+            and self.weight.device.type == "cuda"
         )
 
     def forward(

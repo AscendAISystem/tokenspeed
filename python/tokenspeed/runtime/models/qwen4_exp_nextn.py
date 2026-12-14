@@ -446,8 +446,9 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         del self.model.embed_tokens.weight
         self.model.embed_tokens.weight = embed
         self.lm_head = lm_head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        device_module = torch.get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()
 
     def quantize_lm_head(self, quantization: str) -> None:
         """Project the draft steps through a quantized copy of the shared head.
@@ -470,8 +471,9 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        device_module = torch.get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()
 
     @staticmethod
     def prepare_dsa_topk_for_mtp_decode(

@@ -50,7 +50,7 @@ def nccl_suspend_supported() -> bool:
     return (
         dist.is_available()
         and dist.is_nccl_available()
-        and torch.cuda.is_available()
+        and torch.get_device_module().is_available()
         and callable(getattr(dist.ProcessGroupNCCL, "suspend", None))
         and callable(getattr(dist.ProcessGroupNCCL, "resume", None))
         and tuple(torch.cuda.nccl.version()) >= _MIN_NCCL_VERSION
@@ -63,10 +63,13 @@ def _nccl_backends() -> list:
         dist.is_available()
         and dist.is_initialized()
         and dist.is_nccl_available()
-        and torch.cuda.is_available()
+        and torch.get_device_module().is_available()
     ):
         return []
-    device = torch.device("cuda", torch.cuda.current_device())
+    device_module = torch.get_device_module()
+    device = torch.device(
+        device_module.__name__.rsplit(".", 1)[-1], device_module.current_device()
+    )
     backends = []
     seen: set[int] = set()
     for group in list(distributed_c10d._world.pg_map):

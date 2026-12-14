@@ -57,7 +57,7 @@ class SiluAndMul(torch.nn.Module):
             raise ValueError(
                 f"SwiGLU expects an even [gate, up] width, got {x.shape[-1]}"
             )
-        if not x.is_cuda:
+        if x.device.type != "cuda":
             if fp8_out:
                 raise NotImplementedError("CPU fp8_out silu_and_mul is not implemented")
             if x.device.type == "npu" and self.swiglu_limit is None:
@@ -151,7 +151,7 @@ class SituAndMul(torch.nn.Module):
             raise ValueError(
                 f"SiTU expects an even [gate, up] width, got {x.shape[-1]}"
             )
-        if x.is_cuda:
+        if x.device.type == "cuda":
             from tokenspeed_kernel.ops.activation import situ_and_mul
 
             return situ_and_mul(

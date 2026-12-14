@@ -56,6 +56,39 @@ def rmsnorm(
     return result
 
 
+def add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    x2: torch.Tensor | None,
+    out: torch.Tensor,
+    gemma: bool,
+) -> None:
+    """``residual += x (+ x2)`` then RMSNorm of the sum into ``out``.
+
+    ``npu_add_rms_norm`` fuses the add and the norm; the residual stream is
+    updated in place to the summed value. ``gemma`` scales by ``1 + weight``
+    (checkpoint offset) instead of ``weight``.
+    """
+    if x.shape[0] == 0:
+        return
+    compute_dtype = torch.promote_types(x.dtype, weight.dtype)
+    summand = x if x2 is None else x + x2
+    norm_weight = weight.to(compute_dtype)
+    if gemma:
+        norm_weight = norm_weight + torch.ones_like(norm_weight)
+    result, _, residual_out = torch_npu.npu_add_rms_norm(
+        summand.to(compute_dtype),
+        residual.to(compute_dtype),
+        norm_weight,
+        epsilon=eps,
+    )
+    residual.copy_(residual_out)
+    out.copy_(result.to(x.dtype))
+
+
 def qk_rmsnorm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -77,4 +110,66 @@ def qk_rmsnorm(
     return q_out, k_out
 
 
-__all__ = ["qk_rmsnorm", "rmsnorm"]
+def grouped_gemma_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    group_size: int,
+    eps: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Gemma RMSNorm (multiplier ``1 + weight``) over contiguous groups.
+
+    The Ascend torch composition of :func:`grouped_gemma_rmsnorm`: variance is
+    per contiguous ``group_size`` feature group, computed in FP32.
+    """
+    width = int(x.shape[-1])
+    num_groups = width // group_size
+    groups = x.reshape(-1, num_groups, group_size).float()
+    variance = groups.pow(2).mean(dim=-1, keepdim=True)
+    normed = groups * torch.rsqrt(variance + eps)
+    w = (1.0 + weight.float()).reshape(num_groups, group_size)
+    result = (normed * w.unsqueeze(0)).to(x.dtype).reshape(x.shape)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
+def gemma_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Gemma RMSNorm, optionally adding into a residual stream.
+
+    With ``residual`` this is the fused add + norm (``npu_add_rms_norm`` with
+    the ``1 + weight`` multiplier); without it, the per-row Gemma norm.
+    """
+    if residual is None:
+        return grouped_gemma_rmsnorm(x, weight, int(x.shape[-1]), eps)
+    x_rows = x if x.ndim == 2 and x.stride(-1) == 1 else x.reshape(-1, x.shape[-1])
+    residual_rows = (
+        residual
+        if residual.ndim == 2 and residual.stride(-1) == 1
+        else residual.reshape(-1, residual.shape[-1])
+    )
+    add_rmsnorm(
+        x_rows,
+        residual_rows,
+        weight,
+        eps,
+        x2=None,
+        out=x_rows,
+        gemma=True,
+    )
+    return x_rows.view(x.shape), residual_rows.view(residual.shape)
+
+
+__all__ = [
+    "add_rmsnorm",
+    "gemma_rmsnorm",
+    "grouped_gemma_rmsnorm",
+    "qk_rmsnorm",
+    "rmsnorm",
+]

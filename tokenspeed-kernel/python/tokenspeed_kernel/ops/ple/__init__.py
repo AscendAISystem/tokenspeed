@@ -38,6 +38,7 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.nn.functional as F
 from tokenspeed_kernel._triton import triton as _triton
 from tokenspeed_kernel.ops.ple.triton import (
     _ngram_ids_kernel,
@@ -60,6 +61,287 @@ __all__ = [
     "ple_page_gather_pair",
     "ple_page_scatter",
 ]
+
+
+# ===-----------------------------------------------------------------------===#
+# Ascend torch_npu solution (R-26 self-developed op)
+# ===-----------------------------------------------------------------------===#
+# The PLE block has no fused Ascend kernel. The public launchers dispatch to
+# these torch compositions on NPU: they keep the same contracts and are
+# registered under the ``torch_npu`` solution name. This is the documented
+# performance-degraded path (the project's Triton PLE kernels carry CUDA-only
+# PDL primitives that triton-ascend rejects).
+
+
+def _npu_ple_page_gather_pair(
+    context: torch.Tensor,
+    conv: torch.Tensor,
+    page_ids: torch.Tensor,
+    context_stride: int,
+    conv_stride: int,
+    context_default: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch composition of :func:`ple_page_gather_pair` on NPU.
+
+    ``index_select`` reads each row through the field's own row stride; null
+    pages (id 0) take ``context_default`` for the context row and zero for the
+    conv row, matching the Triton kernel and the runtime's CPU fallback.
+    """
+    del context_stride, conv_stride  # index_select honours the tensor stride
+    rows = page_ids.shape[0]
+    context_out = context.new_empty((rows, *context.shape[1:]))
+    conv_out = conv.new_empty((rows, *conv.shape[1:]))
+    if rows == 0:
+        return context_out, conv_out
+    valid = page_ids > 0
+    safe = page_ids.to(torch.long).clamp_min(0)
+    ctx = context.index_select(0, safe)
+    cv = conv.index_select(0, safe)
+    context_out = torch.where(
+        valid.view(-1, *([1] * (ctx.ndim - 1))),
+        ctx,
+        torch.full_like(ctx, context_default),
+    )
+    conv_out = torch.where(
+        valid.view(-1, *([1] * (cv.ndim - 1))), cv, torch.zeros_like(cv)
+    )
+    return context_out, conv_out
+
+
+def _npu_ple_page_scatter(
+    field: torch.Tensor,
+    page_ids: torch.Tensor,
+    values: torch.Tensor,
+    row_stride: int,
+) -> None:
+    """Torch composition of :func:`ple_page_scatter` on NPU (null pages no-op)."""
+    del row_stride  # index_copy_ honours the field's own row stride
+    rows = page_ids.shape[0]
+    if rows == 0:
+        return
+    valid = page_ids > 0
+    safe = page_ids.to(torch.long).clamp_min(0)
+    null_row = field[0].unsqueeze(0).expand_as(values)
+    stored = torch.where(
+        valid.view(-1, *([1] * (values.ndim - 1))),
+        values.to(field.dtype),
+        null_row,
+    )
+    field.index_copy_(0, safe, stored)
+
+
+def _npu_ple_ngram_ids(
+    input_ids: torch.Tensor,
+    initial: torch.Tensor,
+    req: torch.Tensor,
+    col: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+    *,
+    ngram_size: int,
+    heads_per_ngram: int,
+    eos_token_id: int,
+    uniform_length: int,
+    mod_reciprocals: torch.Tensor | None,
+    need_tail: bool = False,
+    tail_out: torch.Tensor | None = None,
+    tail_block_rows: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Torch composition of :func:`ple_ngram_ids` on NPU.
+
+    Mirrors the reference CPU hash: each row walks left from its anchor over
+    the virtual ``[carried context | tokens]`` sequence, zeroes tokens behind
+    an EOS boundary, folds the SplitMix multipliers with XOR and emits every
+    head's ``mixed % prime + offset`` id. ``mod_reciprocals`` is unused because
+    ``torch.remainder`` matches the exact integer remainder.
+    """
+    del lengths, mod_reciprocals
+    device = input_ids.device
+    batch_size = initial.shape[0]
+    context_len = ngram_size - 1
+    ngram_heads = context_len * heads_per_ngram
+    if uniform_length > 0:
+        total = batch_size * uniform_length
+        rows = torch.arange(total, device=device, dtype=torch.long)
+        req = rows // uniform_length
+        col = rows - req * uniform_length
+        starts = (
+            torch.arange(batch_size, device=device, dtype=torch.long) * uniform_length
+        )
+    else:
+        total = input_ids.shape[0]
+    ids = torch.empty((total, ngram_heads), dtype=torch.long, device=device)
+    tail = (
+        torch.empty((total, context_len), dtype=torch.long, device=device)
+        if need_tail and tail_out is None
+        else None
+    )
+    if total == 0:
+        return ids, tail
+    # Window [total, ngram_size] with the anchor in the last column (the
+    # ``_ngram_ids_torch`` layout): walk ``left`` steps from the anchor.
+    left = torch.arange(ngram_size - 1, -1, -1, device=device)
+    aug_idx = (context_len + col.to(torch.long))[:, None] - left[None, :]
+    req_idx = req.to(torch.long)[:, None].expand(total, ngram_size)
+    in_init = aug_idx < context_len
+    # Clamp BOTH bounds: ``aug_idx`` can reach ``context_len + (ngram_size - 1)``
+    # for tokens past the carried window, which overruns ``initial``'s dim 1
+    # (size ``context_len``). Those out-of-window rows are discarded by the
+    # ``torch.where(in_init, ...)`` below, so reading a legal in-range row keeps
+    # the semantics while avoiding an out-of-bounds read (CPU IndexError, NPU
+    # IndexCheckKernel assertion / aivec 507035). ``in_init`` rows already lie
+    # in ``[0, context_len - 1]`` so the clamp is a no-op for them.
+    init_vals = initial.to(torch.long)[req_idx, aug_idx.clamp(0, context_len - 1)]
+    tok_idx = (starts.to(torch.long)[req_idx] + (aug_idx - context_len)).clamp(
+        0, total - 1
+    )
+    tok_vals = input_ids.to(torch.long)[tok_idx]
+    contexts = torch.where(in_init, init_vals, tok_vals)
+    eos = eos_token_id
+    anchor = contexts[:, -1]
+    mixed = anchor * multipliers[0]
+    blocked = torch.zeros_like(anchor, dtype=torch.bool)
+    blocks = []
+    for position in range(1, ngram_size):
+        tok = contexts[:, ngram_size - 1 - position]
+        tok = torch.where(blocked, torch.full_like(tok, eos), tok)
+        mixed = torch.bitwise_xor(mixed, tok * multipliers[position])
+        blocked = blocked | (tok == eos)
+        head_start = (position - 1) * heads_per_ngram
+        head_end = head_start + heads_per_ngram
+        sizes = vocab_sizes[head_start:head_end]
+        offs = offsets[head_start:head_end]
+        blocks.append(
+            torch.remainder(mixed.unsqueeze(-1), sizes.view(1, -1)) + offs.view(1, -1)
+        )
+    if blocks:
+        ids = torch.cat(blocks, dim=-1)
+    tail_window = contexts[:, 1:]
+    if tail_out is not None:
+        dest = req.to(torch.long) * tail_block_rows + 1 + col.to(torch.long)
+        tail_out[dest] = tail_window
+        tail = None
+    elif need_tail:
+        tail = tail_window
+    return ids, tail
+
+
+def _npu_ple_gate_norm(
+    key: torch.Tensor,
+    query: torch.Tensor,
+    value: torch.Tensor,
+    key_weight: torch.Tensor,
+    query_weight: torch.Tensor,
+    conv_weight: torch.Tensor,
+    *,
+    hc_count: int,
+    hidden_size: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch composition of :func:`ple_gate_norm` on NPU.
+
+    Replicates the reference fallback: three grouped Gemma RMSNorms (multiplier
+    ``1 + weight`` already folded into the passed ``gemma_weight``) and the
+    signed-sqrt query-key gate, then the conv-input norm.
+    """
+    total = key.shape[0]
+    gated = key.new_empty((total, hc_count * hidden_size))
+    normalized = torch.empty_like(gated)
+    if total == 0:
+        return gated, normalized
+
+    def _grouped_gemma(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        orig = x.shape
+        groups = x.reshape(-1, hc_count, hidden_size).float()
+        variance = groups.pow(2).mean(dim=-1, keepdim=True)
+        normed = groups * torch.rsqrt(variance + eps)
+        w = weight.reshape(hc_count, hidden_size).float()
+        return (normed * w.unsqueeze(0)).reshape(orig).to(x.dtype)
+
+    key_norm = _grouped_gemma(key, key_weight).unflatten(-1, (hc_count, hidden_size))
+    query_norm = _grouped_gemma(query, query_weight).unflatten(
+        -1, (hc_count, hidden_size)
+    )
+    gate = (key_norm * query_norm).sum(-1, keepdim=True) / math.sqrt(hidden_size)
+    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
+    normalized = _grouped_gemma(gated, conv_weight)
+    return gated, normalized
+
+
+def _npu_ple_conv_sequences(
+    values: torch.Tensor,
+    initial: torch.Tensor,
+    weight: torch.Tensor,
+    req: torch.Tensor,
+    col: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    *,
+    total_tokens: int,
+    batch_size: int,
+    dilation: int,
+    kernel_size: int,
+    state_len: int,
+    write_final: bool,
+    weights_independent: bool,
+    add_terms: tuple[torch.Tensor, ...] = (),
+    windows: torch.Tensor | None = None,
+    windows_block_rows: int = 0,
+    scatter_windows: bool = False,
+    compact_windows: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Torch composition of :func:`ple_conv_sequences` on NPU.
+
+    Packs the variable-length batch into ``[bs, state_len + max_len, C]`` (each
+    request prefixed by its carried conv window), runs one grouped dilated
+    conv + SiLU, gathers the per-token outputs, folds the addends, and derives
+    the trailing state / window tensors. Matches the project's reference
+    fallback.
+    """
+    del weights_independent, starts, compact_windows
+    device = values.device
+    channels = values.shape[-1]
+    values_c = values.contiguous()
+    max_len = int(lengths.max().item()) if lengths.numel() else 0
+    conv_output = torch.empty_like(values_c)
+    packed = values.new_zeros((batch_size, state_len + max_len, channels))
+    req_l = req.to(torch.long)
+    col_l = col.to(torch.long)
+    if state_len:
+        packed[:, :state_len, :] = initial.transpose(1, 2).to(values.dtype)
+    packed[req_l, state_len + col_l, :] = values
+    packed_t = packed.transpose(1, 2).contiguous()  # [bs, C, state_len + max_len]
+    conv = F.conv1d(
+        packed_t,
+        weight.to(values.dtype).reshape(channels, 1, kernel_size),
+        dilation=dilation,
+        groups=channels,
+    )
+    conv = F.silu(conv)
+    conv_output = conv[req_l, :, col_l]
+    for term in add_terms:
+        conv_output = conv_output + term
+    if state_len:
+        windows_full = packed_t.unfold(2, state_len, 1)  # [bs, C, max_len+1, state_len]
+        rows = torch.arange(batch_size, device=device)
+        intermediate = windows_full[req_l, :, col_l + 1, :]
+        final_conv = windows_full[rows, :, lengths.to(torch.long), :]
+    else:
+        intermediate = values.new_empty((total_tokens, channels, 0))
+        final_conv = values.new_empty((batch_size, channels, 0))
+    if not write_final:
+        final_conv = values.new_empty((0, channels, state_len))
+    if windows is None:
+        windows_out = values.new_empty((0, channels, state_len))
+    else:
+        windows_out = windows
+        if scatter_windows and intermediate.numel():
+            windows_out[req_l * windows_block_rows + 1 + col_l] = intermediate
+    return conv_output, final_conv, windows_out
 
 
 def ple_host_gather(
@@ -260,6 +542,26 @@ def ple_ngram_ids(
             raise ValueError("tail_out must be a contiguous context scratch tensor")
         if tail_block_rows <= 0 or tail_out.shape[0] < batch_size * tail_block_rows:
             raise ValueError("tail_out is smaller than the requested block layout")
+    if current_platform().is_npu:
+        return _npu_ple_ngram_ids(
+            input_ids,
+            initial,
+            req,
+            col,
+            lengths,
+            starts,
+            multipliers,
+            vocab_sizes,
+            offsets,
+            ngram_size=ngram_size,
+            heads_per_ngram=heads_per_ngram,
+            eos_token_id=eos_token_id,
+            uniform_length=uniform_length,
+            mod_reciprocals=mod_reciprocals,
+            need_tail=need_tail,
+            tail_out=tail_out,
+            tail_block_rows=tail_block_rows,
+        )
     work_items = max(total, batch_size) if scatter_tail else total
     if work_items == 0:
         return ids, tail
@@ -313,6 +615,15 @@ def ple_page_gather_pair(
     conv_out = conv.new_empty((rows, *conv.shape[1:]))
     if rows == 0:
         return context_out, conv_out
+    if current_platform().is_npu:
+        return _npu_ple_page_gather_pair(
+            context,
+            conv,
+            page_ids,
+            context_stride,
+            conv_stride,
+            context_default,
+        )
     context_numel = context_out[0].numel()
     conv_numel = conv_out[0].numel()
     block = min(1024, _triton.next_power_of_2(max(context_numel, conv_numel)))
@@ -354,6 +665,9 @@ def ple_page_scatter(
 
     rows = page_ids.shape[0]
     if rows == 0:
+        return
+    if current_platform().is_npu:
+        _npu_ple_page_scatter(field, page_ids, values, row_stride)
         return
     numel = values[0].numel()
     block = min(1024, _triton.next_power_of_2(numel))
@@ -470,6 +784,28 @@ def ple_conv_sequences(
         ):
             raise ValueError("windows is smaller than the requested block layout")
         write_windows = True
+    if current_platform().is_npu:
+        return _npu_ple_conv_sequences(
+            values,
+            initial,
+            weight,
+            req,
+            col,
+            lengths,
+            starts,
+            total_tokens=total_tokens,
+            batch_size=batch_size,
+            dilation=dilation,
+            kernel_size=kernel_size,
+            state_len=state_len,
+            write_final=write_final,
+            weights_independent=weights_independent,
+            add_terms=add_terms,
+            windows=windows,
+            windows_block_rows=windows_block_rows,
+            scatter_windows=scatter_windows,
+            compact_windows=compact_windows,
+        )
     tiled = (
         total_tokens >= 1024
         and channels >= 1024
@@ -564,6 +900,18 @@ def ple_gate_norm(
     normalized = torch.empty_like(gated)
     if total == 0:
         return gated, normalized
+    if current_platform().is_npu:
+        return _npu_ple_gate_norm(
+            key,
+            query,
+            value,
+            key_weight,
+            query_weight,
+            conv_weight,
+            hc_count=hc_count,
+            hidden_size=hidden_size,
+            eps=eps,
+        )
     # Row strides let kv_proj's split views feed the kernel without a
     # contiguity copy; only the last dim must be dense.
     if key.stride(-1) != 1:
@@ -594,3 +942,88 @@ def ple_gate_norm(
         **({"launch_pdl": True} if use_pdl else {}),
     )
     return gated, normalized
+
+
+# ===-----------------------------------------------------------------------===#
+# Ascend torch_npu registrations (R-26 注册落位)
+# ===-----------------------------------------------------------------------===#
+# The public PLE launchers dispatch to the torch compositions on NPU above;
+# these registrations publish the solution under the standard kernel-solution
+# name so platform-aware selection and tooling see the Ascend implementation.
+if current_platform().is_npu:
+    from tokenspeed_kernel.platform import CapabilityRequirement
+    from tokenspeed_kernel.registry import Priority, register_kernel
+    from tokenspeed_kernel.signature import format_signatures
+
+    _ASCEND_CAP = CapabilityRequirement(vendors=frozenset({"ascend"}))
+    _PLE_FLOAT = {torch.bfloat16, torch.float16, torch.float32}
+
+    @register_kernel(
+        "ple",
+        "ple_ngram_ids",
+        name="torch_npu_ple_ngram_ids",
+        solution="torch_npu",
+        capability=_ASCEND_CAP,
+        priority=Priority.PORTABLE,
+        signatures=format_signatures(
+            ("input_ids", "initial", "req", "col", "lengths", "starts"),
+            "dense",
+            {torch.int64},
+        ),
+    )
+    def torch_npu_ple_ngram_ids(*args, **kwargs):
+        return _npu_ple_ngram_ids(*args, **kwargs)
+
+    @register_kernel(
+        "ple",
+        "ple_gate_norm",
+        name="torch_npu_ple_gate_norm",
+        solution="torch_npu",
+        capability=_ASCEND_CAP,
+        priority=Priority.PORTABLE,
+        signatures=format_signatures(
+            ("key", "query", "value", "key_weight", "query_weight", "conv_weight"),
+            "dense",
+            _PLE_FLOAT,
+        ),
+    )
+    def torch_npu_ple_gate_norm(*args, **kwargs):
+        return _npu_ple_gate_norm(*args, **kwargs)
+
+    @register_kernel(
+        "ple",
+        "ple_page_gather_pair",
+        name="torch_npu_ple_page_gather_pair",
+        solution="torch_npu",
+        capability=_ASCEND_CAP,
+        priority=Priority.PORTABLE,
+        signatures=format_signatures(("context", "conv"), "dense", _PLE_FLOAT),
+    )
+    def torch_npu_ple_page_gather_pair(*args, **kwargs):
+        return _npu_ple_page_gather_pair(*args, **kwargs)
+
+    @register_kernel(
+        "ple",
+        "ple_page_scatter",
+        name="torch_npu_ple_page_scatter",
+        solution="torch_npu",
+        capability=_ASCEND_CAP,
+        priority=Priority.PORTABLE,
+        signatures=format_signatures(("field", "values"), "dense", _PLE_FLOAT),
+    )
+    def torch_npu_ple_page_scatter(*args, **kwargs):
+        return _npu_ple_page_scatter(*args, **kwargs)
+
+    @register_kernel(
+        "ple",
+        "ple_conv_sequences",
+        name="torch_npu_ple_conv_sequences",
+        solution="torch_npu",
+        capability=_ASCEND_CAP,
+        priority=Priority.PORTABLE,
+        signatures=format_signatures(
+            ("values", "initial", "weight"), "dense", _PLE_FLOAT
+        ),
+    )
+    def torch_npu_ple_conv_sequences(*args, **kwargs):
+        return _npu_ple_conv_sequences(*args, **kwargs)

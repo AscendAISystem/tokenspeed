@@ -64,7 +64,12 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     initialize_dummy_weights,
     non_unit_kv_scale_message,
     np_cache_weights_iterator,
+    npu_dequant_fp8_weight_stream,
+    npu_fp8_block_dequant_active,
+    npu_fp8_subset_resident_active,
+    npu_resident_fp8_weight_stream,
     pt_weights_iterator,
+    read_block_scale_inv_map,
     runai_streamer_weights_iterator,
     safetensors_filtered_weights_iterator,
     safetensors_tensor_shapes,
@@ -133,6 +138,14 @@ def _get_quantization_config(
     """Get the quantization config."""
     if model_config.quantization is not None:
         quant_config = get_quant_config(model_config, load_config)
+        if quant_config is None:
+            # NPU bf16 fallback: the requested quantization scheme (e.g.
+            # nvfp4/mxfp4/mxfp8/fp8) has no Ascend kernel and the checkpoint
+            # carries no resolvable quant config, so the loader degrades to
+            # unquantized bf16 (see weight_utils.get_quant_config). Skip the
+            # GPU capability/dtype gates and build the model unquantized; the
+            # W22-W25 layer/op bf16 fallbacks then run.
+            return None
         platform = current_platform()
         capability = platform.arch_version.major * 10 + platform.arch_version.minor
         if capability < quant_config.get_min_capability():
@@ -643,6 +656,20 @@ class DefaultModelLoader(BaseModelLoader):
             with startup_phase("weights.read_copy"):
                 kv_cache_scales: dict[str, torch.Tensor] = {}
                 checkpoint_shapes: dict[str, tuple[int, ...]] = {}
+                # M2-R2 loader (W39, single-card V05): the routed-expert FP8
+                # bytes stay resident (UINT8) and are software-dequantized per
+                # active subset in forward; dense q/k/v/o are dequantized on
+                # the CPU at load. Mutually exclusive with the M3/W38 dequant
+                # (multi-card V06) by world size.
+                npu_fp8_resident = npu_fp8_subset_resident_active(model_config)
+                # M3 loader dequant (W38): a block-wise FP8-serialized
+                # checkpoint cannot run quantized on NPU (torch_npu has no FP8
+                # arithmetic). ``get_quant_config`` already degraded the build
+                # to unquantized bf16; here every FP8 weight is dequantized by
+                # its weight_scale_inv on the CPU as it streams in.
+                npu_fp8_dequant = (not npu_fp8_resident) and (
+                    npu_fp8_block_dequant_active(model_config)
+                )
 
                 def startup_weights():
                     for prepared in self._get_checkpoint_sources(
@@ -652,7 +679,33 @@ class DefaultModelLoader(BaseModelLoader):
                         model_config.mapping,
                     ):
                         checkpoint_shapes.update(prepared.read_shapes())
-                        yield from prepared.weights
+                        weights = prepared.weights
+                        if npu_fp8_resident:
+                            if not prepared.safetensors_files:
+                                raise RuntimeError(
+                                    "NPU FP8-resident MoE requires safetensors "
+                                    "checkpoint shards to read weight_scale_inv."
+                                )
+                            weights = npu_resident_fp8_weight_stream(
+                                weights,
+                                read_block_scale_inv_map(
+                                    prepared.safetensors_files, prepared.prefix
+                                ),
+                            )
+                        elif npu_fp8_dequant:
+                            if not prepared.safetensors_files:
+                                raise RuntimeError(
+                                    "NPU block-wise FP8 dequant requires "
+                                    "safetensors checkpoint shards to read "
+                                    "weight_scale_inv."
+                                )
+                            weights = npu_dequant_fp8_weight_stream(
+                                weights,
+                                read_block_scale_inv_map(
+                                    prepared.safetensors_files, prepared.prefix
+                                ),
+                            )
+                        yield from weights
 
                 model.load_weights(
                     split_kv_cache_scales(startup_weights(), kv_cache_scales)

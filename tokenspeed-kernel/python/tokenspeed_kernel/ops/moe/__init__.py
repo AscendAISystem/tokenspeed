@@ -57,6 +57,7 @@ __all__ = [
     "latent_moe_input_projections",
     "try_latent_moe_input_projections",
     "moe_apply",
+    "moe_finalize_gate_add",
     "moe_plan",
     "moe_prepare_input_buffers",
     "moe_process_weights",
@@ -102,6 +103,12 @@ def try_router_gemm_nvfp4(
     The caller retains routing and the unfused fallback. Explicit overrides
     must execute or raise; they are never silently ignored.
     """
+    if current_platform().is_npu:
+        # R-21 NPU bf16 路由承接：NVFP4 私有格式昇腾无原生对应（RK-2），不迁移
+        # 也不尝试选择 NVFP4 专用 kernel——直接短路返回 None，调用方回退到普通
+        # bf16 路由器（self.gate 的 bf16 linear）。MXFP4 重量化路线待人工拍板
+        # （需人工审核项，默认 bf16 承接），本分支不触发任何 nvfp4 专用调用。
+        return None
     if hidden_states.ndim != 2 or router_weight.ndim != 2:
         raise ValueError("router projection requires 2D input and weights")
     if router_weight.shape[1] != hidden_states.shape[1]:
@@ -1125,6 +1132,9 @@ def _moe_sigmoid_bias_topk(
 # Routing and expert APIs
 # ===-----------------------------------------------------------------------===#
 
+from tokenspeed_kernel.ops.activation.triton import (  # noqa: E402
+    moe_finalize_gate_add as _triton_moe_finalize_gate_add,
+)
 from tokenspeed_kernel.ops.moe._triton.bf16 import (  # noqa: E402
     _check_route_tensors as _check_bf16_route_tensors,
 )
@@ -1188,6 +1198,58 @@ def moe_sigmoid_bias_topk_routing(
         num_local_experts=num_local_experts,
         routing=routing,
         enable_pdl=enable_pdl,
+    )
+
+
+def moe_finalize_gate_add(
+    gemm2_out: torch.Tensor,
+    expanded_idx_to_permuted_idx: torch.Tensor | None,
+    expert_weights: torch.Tensor,
+    hidden_states: torch.Tensor,
+    gate_weight: torch.Tensor,
+    shared_output: torch.Tensor,
+) -> torch.Tensor:
+    """MoE finalize fused with ``fused_gate_sigmoid_mul_add`` (R-14 selection point).
+
+    ``out[t] = bf16(bf16(sum_k w[t, k] * gemm2_out[perm[t, k]]) +
+    sigmoid(hidden_states[t] . gate_weight) * shared_output[t])``, bitwise equal
+    to the TRT-LLM finalize followed by ``fused_gate_sigmoid_mul_add``.
+
+    Platform dispatch:
+    - NPU: torch composition replicating ``torch_npu.npu_moe_finalize_routing``'s
+      arithmetic (FP32 slot-order sum of BF16 route rows times weights, one BF16
+      rounding) plus ``torch.add`` of the gated shared output. The Ascend apply
+      kernel already finalizes through ``npu_moe_finalize_routing`` internally
+      (``supports_deferred_finalize=False``); this entry keeps the model-level
+      fused-finalize API available on NPU.
+    - Other platforms: the portable Triton kernel.
+    """
+    if current_platform().is_npu:
+        num_tokens, top_k = expert_weights.shape
+        if expanded_idx_to_permuted_idx is None:
+            rows = torch.arange(num_tokens * top_k, device=gemm2_out.device).view(
+                num_tokens, top_k
+            )
+        else:
+            rows = expanded_idx_to_permuted_idx.reshape(num_tokens, top_k)
+        valid = rows >= 0
+        safe_rows = rows.clamp_min(0)
+        routes = gemm2_out[safe_rows.long()]  # [tokens, top_k, hidden]
+        routed = (
+            (expert_weights.unsqueeze(-1) * routes.float())
+            .masked_fill(~valid.unsqueeze(-1), 0.0)
+            .sum(1)
+        )
+        routed = routed.to(torch.bfloat16)
+        gate = torch.sigmoid(hidden_states.float() @ gate_weight.float().unsqueeze(1))
+        return (routed.float() + gate * shared_output.float()).to(torch.bfloat16)
+    return _triton_moe_finalize_gate_add(
+        gemm2_out,
+        expanded_idx_to_permuted_idx,
+        expert_weights,
+        hidden_states,
+        gate_weight,
+        shared_output,
     )
 
 

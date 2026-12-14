@@ -194,6 +194,10 @@ def gqa_prologue(
         if isinstance(norm, HeadNorm) and norm.round_before_rope
         else frozenset()
     )
+    if current_platform().is_npu and solution is None:
+        # NPU combination branch: the torch_npu solution chains the Ascend
+        # per-step ops (npu qk-rmsnorm + npu rope + npu KV scatter).
+        solution = "torch_npu"
     kernel = _select(
         "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
     )
@@ -489,5 +493,6 @@ __all__ = [
 
 
 # Backend registration (side-effect imports)
+import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

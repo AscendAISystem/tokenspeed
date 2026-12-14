@@ -299,7 +299,7 @@ if current_platform().is_npu:
         priority=Priority.PERFORMANT,
         traits={
             **_NPU_OPTIONS,
-            "q_len": frozenset({1}),
+            "q_len": frozenset(range(1, 17)),
             "page_size": frozenset({64, 128}),
         },
     )
