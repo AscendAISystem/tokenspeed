@@ -648,7 +648,6 @@ class NgramEmbedding(nn.Module):
         Returns:
             ``[.., seq_len, hidden_size]`` enriched embeddings.
         """
-        seq_len = input_ids.size(-1)
         if self.tp_size > 1 and query_shard is not None:
             raise NotImplementedError(
                 "TP-sharded LongCat n-gram tables require the complete packed "
