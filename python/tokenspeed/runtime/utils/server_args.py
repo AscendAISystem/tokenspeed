@@ -3003,7 +3003,11 @@ class ServerArgs:
         elif not self.disable_kvstore:
             self.enable_kvstore = True
 
-        if self.kvstore_storage_backend is not None and not self.enable_kvstore:
+        if (
+            self.kvstore_storage_backend is not None
+            and not self.enable_kvstore
+            and not (self.device == "npu" and self.shared_l2_config is not None)
+        ):
             raise ValueError(
                 "L3 storage (--kvstore-storage-backend) requires Host L2; "
                 "unset --disable-kvstore"
@@ -3815,6 +3819,11 @@ class ServerArgs:
             # programmatic-dependent-launch feature, not tested on NPU).
             if not self.disable_pdl:
                 raise ValueError("NPU execution requires --disable-pdl")
+            from tokenspeed.runtime.utils.ascend_server_args import (
+                validate_ascend_server_args,
+            )
+
+            validate_ascend_server_args(self)
 
         self.validate_petit_moe_options()
         self.validate_rank_emulation()
