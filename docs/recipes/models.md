@@ -1120,6 +1120,124 @@ tokenspeed serve Qwen/Qwen3-30B-A3B \
   --port 8000
 ```
 
+## Llama 3.2
+
+### Llama-3.2 on Ascend NPU
+
+The Ascend path supports Llama-3.2-1B-Instruct on 910B3 (A2) NPUs (A2 is the
+only validated generation): single-card eager and decode ACL Graph serving,
+plus 2-card TP2 and DP2. The dense Llama implementation covers the canonical
+Llama-2 / Llama-3 / Llama-3.1 / Llama-3.2 family declared as
+`LlamaForCausalLM`; only the Llama-3.2-1B-Instruct checkpoint is validated, and
+other model sizes are unverified.
+
+The validated environment is Linux aarch64, Ascend 910B3 / A2, CANN 9.2.0,
+Python 3.12.15, PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0,
+Transformers 5.12.0, Triton 3.5.0, and Triton-Ascend 3.2.1. Set
+`TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0` explicitly: the install
+script defaults to CANN 9.0.0. From the repository root, inside a clean venv,
+install the Ascend dependencies, source CANN, expose the source packages, and
+raise the locked-memory limit:
+
+```bash
+TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 test/ci_system/install_triton_ascend.sh
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+ulimit -l unlimited
+
+python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
+  --served-model-name llama-3.2 \
+  --device npu \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 1 \
+  --enforce-eager \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --disable-autotune \
+  --max-model-len 4096 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --chunked-prefill-size 4096 \
+  --load-format auto \
+  --enable-output-logprobs \
+  --reasoning-parser passthrough \
+  --host 0.0.0.0 \
+  --port 31889
+```
+
+`ulimit -l unlimited` is required: containers default to 64 KiB of locked
+memory, and Ascend pinned host buffers fail with
+`aclrtMallocHostWithCfg 207001 / EL0018 Resource_Error_Insufficient_Host_Memory`.
+`--disable-pdl` is also required for `--device npu`; without it startup fails
+with `NPU execution requires --disable-pdl`. The command runs eagerly
+(`--enforce-eager`); decode ACL Graph capture/replay is also validated without
+`--enforce-eager` using `--max-cudagraph-capture-size 4
+--cudagraph-capture-sizes 1 2 4` (keep `--disable-prefill-graph`). Prefill
+graphs and performance/warmup are not validated. For single-card local tests,
+replace `--host 0.0.0.0` with `--host 127.0.0.1`. Two-card TP2
+(`--tensor-parallel-size 2 --dense-tp-size 2 --lm-head-tp-size 2`) and DP2
+(`--data-parallel-size 2 --attn-tp-size 1 --dist-init-addr 127.0.0.1:29500`)
+require two visible NPUs and a resolvable local hostname
+(`getent hosts $(hostname)`); otherwise add a minimal hosts entry or pass an
+explicit `--dist-init-addr` (DP2 always requires it). See the
+[guide](../guides/llama32-npu.md) for the full two-card commands and port-slot
+notes.
+
+The script installs `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
+`tokenspeed-engine`, `tokenspeed-kernel/python`, and `python` from this
+checkout in editable mode. Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default
+600 seconds); if installation times out (for example at the `scheduler`
+build-isolation dependency download), retry with network/mirror access or an
+offline wheelhouse (`PIP_NO_INDEX=1 PIP_FIND_LINKS=/path/to/wheels`). After
+installation, verify `tokenspeed-scheduler==0.1.58`, that `tokenspeed`,
+`tokenspeed_kernel`, `tokenspeed_kernel_npu`, and `tokenspeed_engine` import,
+that the `tokenspeed-engine` native artifacts exist (`_native.abi3.so`,
+`_host.abi3.so`, `bin/ts-host`), and that `python -m tokenspeed.cli env`
+succeeds. If `tokenspeed_engine._native` is missing, rebuild with
+`pip install -e ./tokenspeed-engine --no-build-isolation`. Do not substitute
+the PyPI `tokenspeed-engine` wheel: it lacks `SharedL2Config`, which the
+current runtime imports.
+
+Memory Saver (`--enable-memory-saver`, with an explicit
+`--weight-memory-policy`; V18 uses `--weight-memory-policy cpu_backup
+--acl-graph-memory-policy discard --enable-rl`) also requires
+`torch-npu-memory-saver==0.1.6` and the environment variables
+`TORCH_DEVICE_BACKEND_AUTOLOAD=1`,
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:False`, `TORCH_HCCL_ZERO_COPY=0`,
+`TASK_QUEUE_ENABLE=1`, and `ASCEND_LAUNCH_BLOCKING=0`; see the
+[Ascend ACL Graph Memory Saver guide](../serving/ascend-memory-saver.md) for
+deployment prerequisites and policies.
+
+The NPU path supports only unquantized BF16 weights and a BF16 KV cache
+(`--kv-cache-dtype auto` or `bfloat16`); other quantization formats and
+KV-cache precisions are rejected at startup. `--load-format runai_streamer` is
+rejected on NPU; argparse accepts `auto`, `safetensors`, `pt`,
+`runai_streamer`, `npcache`, `dummy`, and `extensible`, and NPU validation
+only rejects `runai_streamer`. Only `auto` is exercised here; other
+non-rejected formats are unvalidated on NPU. Peer prefix (`--peer-prefix-*`)
+and PD/EPD disaggregation (`--disaggregation-mode`) require an
+Ascend-compatible `tokenspeed-mooncake` transport engine and are not supported
+or validated in this environment. Shared L2 (V8), full-vocabulary binary top-k
+(V21), and `--numerics rl-bitwise` (V23) are config/library gate checks only
+(configuration and fail-closed behavior); F33 and F36 fail closed on
+Llama-3.2-1B, so they do not claim functional availability, and the NPU data
+path for a Shared L2 pool is not implemented or validated. Online weight
+update (`--model-update-*`, F26) validates only the configuration contract and
+lazy SDK import; reasoning parsing validates only the
+`--reasoning-parser passthrough` argument and tool-call parsing is unvalidated.
+Pipeline parallelism (`--pipeline-parallel-size > 1`) is not validated on NPU.
+Two-card TP2 and DP2 are validated; other parallel sizes are unverified. The
+default command uses greedy sampling; `ascend_full` probability sampling was
+exercised only through the portable Torch fallback (native `flash_ops` is
+untested). Performance and accuracy are not validated.
+
+See the [Llama-3.2 on Ascend NPU guide](../guides/llama32-npu.md) for the full
+runbook, curl smoke test, and troubleshooting.
+
 ## LongCat-Flash-Lite
 
 ### LongCat-Flash-Lite on Ascend NPU
