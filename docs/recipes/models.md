@@ -1133,20 +1133,22 @@ other model sizes are unverified.
 
 The validated environment is Linux aarch64, Ascend 910B3 / A2, CANN 9.2.0,
 Python 3.12.15, PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0,
-Transformers 5.12.0, Triton 3.5.0, and Triton-Ascend 3.2.1. Set
-`TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0` explicitly: the install
-script defaults to CANN 9.0.0. From the repository root, inside a clean venv,
-install the Ascend dependencies, source CANN, expose the source packages, and
-raise the locked-memory limit:
+Transformers 5.12.0, Triton 3.5.0, and Triton-Ascend 3.2.1. From the repository
+root, install the Ascend dependencies with the clean-venv installer, source
+CANN, expose the source packages and the C++20 compiler wrapper, and raise the
+locked-memory limit:
 
 ```bash
-TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 test/ci_system/install_triton_ascend.sh
+export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+rm -rf /tmp/tokenspeed-ascend-venv
+tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
+export CC=/tmp/tokenspeed-ascend-venv/bin/g++-cxx20
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ulimit -l unlimited
 
-python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
+/tmp/tokenspeed-ascend-venv/bin/python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
   --served-model-name llama-3.2 \
   --device npu \
   --dtype bfloat16 \
@@ -1187,20 +1189,19 @@ explicit `--dist-init-addr` (DP2 always requires it). See the
 [guide](../guides/llama32-npu.md) for the full two-card commands and port-slot
 notes.
 
-The script installs `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
-`tokenspeed-engine`, `tokenspeed-kernel/python`, and `python` from this
-checkout in editable mode. Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default
-600 seconds); if installation times out (for example at the `scheduler`
-build-isolation dependency download), retry with network/mirror access or an
-offline wheelhouse (`PIP_NO_INDEX=1 PIP_FIND_LINKS=/path/to/wheels`). After
-installation, verify `tokenspeed-scheduler==0.1.58`, that `tokenspeed`,
-`tokenspeed_kernel`, `tokenspeed_kernel_npu`, and `tokenspeed_engine` import,
-that the `tokenspeed-engine` native artifacts exist (`_native.abi3.so`,
-`_host.abi3.so`, `bin/ts-host`), and that `python -m tokenspeed.cli env`
-succeeds. If `tokenspeed_engine._native` is missing, rebuild with
-`pip install -e ./tokenspeed-engine --no-build-isolation`. Do not substitute
-the PyPI `tokenspeed-engine` wheel: it lacks `SharedL2Config`, which the
-current runtime imports.
+The installer creates a clean venv, installs the pinned lock
+(`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`, with `pytest==8.3.2`
+and without `torchvision`), generates the C++20 `CC` wrapper
+`$TOKENSPEED_VENV_DIR/bin/g++-cxx20`, rebuilds `tokenspeed-engine` and
+`tokenspeed-scheduler` from source, and verifies the imports, native artifacts,
+`tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
+exiting. `TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
+installs; delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
+Python for serving and export the same `CC` when running Triton JIT/verify. Do
+not substitute the PyPI `tokenspeed-engine` wheel: it lacks `SharedL2Config`,
+which the current runtime imports. See the
+[guide](../guides/llama32-npu.md#install-the-ascend-dependencies) for
+installation details.
 
 Memory Saver (`--enable-memory-saver`, with an explicit
 `--weight-memory-policy`; V18 uses `--weight-memory-policy cpu_backup
@@ -1212,28 +1213,36 @@ Memory Saver (`--enable-memory-saver`, with an explicit
 [Ascend ACL Graph Memory Saver guide](../serving/ascend-memory-saver.md) for
 deployment prerequisites and policies.
 
-The NPU path supports only unquantized BF16 weights and a BF16 KV cache
-(`--kv-cache-dtype auto` or `bfloat16`); other quantization formats and
-KV-cache precisions are rejected at startup. `--load-format runai_streamer` is
-rejected on NPU; argparse accepts `auto`, `safetensors`, `pt`,
-`runai_streamer`, `npcache`, `dummy`, and `extensible`, and NPU validation
-only rejects `runai_streamer`. Only `auto` is exercised here; other
-non-rejected formats are unvalidated on NPU. Peer prefix (`--peer-prefix-*`)
-and PD/EPD disaggregation (`--disaggregation-mode`) require an
-Ascend-compatible `tokenspeed-mooncake` transport engine and are not supported
-or validated in this environment. Shared L2 (V8), full-vocabulary binary top-k
-(V21), and `--numerics rl-bitwise` (V23) are config/library gate checks only
-(configuration and fail-closed behavior); F33 and F36 fail closed on
-Llama-3.2-1B, so they do not claim functional availability, and the NPU data
-path for a Shared L2 pool is not implemented or validated. Online weight
-update (`--model-update-*`, F26) validates only the configuration contract and
-lazy SDK import; reasoning parsing validates only the
+The validated Llama-3.2 path supports only unquantized BF16 weights and a BF16
+KV cache (`--kv-cache-dtype auto` or `bfloat16`); other quantization formats
+and KV-cache precisions are rejected at Llama-3.2 startup. Other NPU models keep
+their existing quantization support (for example GPT-OSS `--quantization
+mxfp4`). `--load-format runai_streamer` is rejected on NPU; argparse accepts
+`auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and
+`extensible`, and NPU validation only rejects `runai_streamer`. Only `auto` is
+exercised here; other non-rejected formats are unvalidated on NPU. Peer prefix
+(`--peer-prefix-*`) and PD/EPD disaggregation (`--disaggregation-mode`) require
+an Ascend-compatible `tokenspeed-mooncake` transport engine and are not
+supported or validated in this environment. Shared L2 (V8), full-vocabulary
+binary top-k (V21), and `--numerics rl-bitwise` (V23) are config/library gate
+checks only (configuration and fail-closed behavior); F33 and F36 fail closed
+on Llama-3.2-1B, so they do not claim functional availability, and the NPU data
+path for a Shared L2 pool is not implemented or validated. Online weight update
+(`--model-update-*`, F26) validates only the configuration contract and lazy
+SDK import; reasoning parsing validates only the
 `--reasoning-parser passthrough` argument and tool-call parsing is unvalidated.
 Pipeline parallelism (`--pipeline-parallel-size > 1`) is not validated on NPU.
-Two-card TP2 and DP2 are validated; other parallel sizes are unverified. The
-default command uses greedy sampling; `ascend_full` probability sampling was
-exercised only through the portable Torch fallback (native `flash_ops` is
-untested). Performance and accuracy are not validated.
+Two-card TP2 and DP2 are validated; other parallel sizes are unverified, and
+dense TP independent parallelism (`--dense-tp-size` different from
+`--attn-tp-size`) is unverified because the validated TP2 run uses attention
+TP, dense TP, and LM-head TP all at 2 (V3). The default command uses greedy
+sampling; `ascend_full` probability sampling was exercised only through the
+portable Torch fallback (native `flash_ops` is untested). Observability
+validation covers `/metrics`, request statistics, and the profiler module only;
+OTLP traces and `--kv-events-config` are unverified. Overlap scheduling is
+covered on the default path; `--disable-overlap-schedule` is not separately
+validated. Only Llama-3.2-1B-Instruct on 910B3 / A2 is validated. Performance
+and accuracy are not validated.
 
 See the [Llama-3.2 on Ascend NPU guide](../guides/llama32-npu.md) for the full
 runbook, curl smoke test, and troubleshooting.

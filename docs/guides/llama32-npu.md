@@ -11,11 +11,12 @@ and the parameter reference in
 - Linux on aarch64.
 - Ascend NPU hardware (validated on 910B3 / A2 devices only; other Ascend
   generations are outside the validated set).
-- CANN 9.2.0 installed at `/usr/local/Ascend/cann-9.2.0`. Set
-  `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0` explicitly: the install
-  script defaults to CANN 9.0.0, so omitting it builds against the wrong tree.
-- A Python 3.12.15 virtual environment with PyTorch 2.14.0+cpu and a matching
-  `torch_npu` 2.14.0 build. Use matching PyTorch and `torch_npu` versions.
+- CANN 9.2.0 installed at `/usr/local/Ascend/cann-9.2.0`. Export
+  `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0` (the installer defaults to
+  this path and fails if its `set_env.sh` is missing).
+- Python 3.12.15 available as `python3` (`TOKENSPEED_PYTHON_BIN`) for the
+  installer to create a fresh virtual environment. The pinned lock installs
+  PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0.
 - Transformers 5.12.0.
 - Triton 3.5.0 and Triton-Ascend 3.2.1.
 - A TokenSpeed checkout that also contains the `tokenspeed-kernel` and
@@ -43,54 +44,85 @@ sizes are unverified.
 
 ## Install the Ascend dependencies
 
-From the repository root, inside a clean activated venv:
+The recommended installer is
+[`tokenspeed-kernel-npu/scripts/install_ascend_env.sh`](../../tokenspeed-kernel-npu/scripts/install_ascend_env.sh).
+It needs a fresh `TOKENSPEED_VENV_DIR` (default `/tmp/tokenspeed-ascend-venv`)
+and refuses to reuse an existing one, so delete any previous path first. From
+the repository root:
 
 ```bash
-TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0 test/ci_system/install_triton_ascend.sh
+export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+rm -rf /tmp/tokenspeed-ascend-venv
+# Optional for offline installs:
+# export TOKENSPEED_WHEELHOUSE=/path/to/wheels
+tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 ```
 
-The script defaults `TOKENSPEED_CANN_ROOT` to `/usr/local/Ascend/cann-9.0.0`;
-always set it explicitly for Llama-3.2. Each pip step uses
-`TOKENSPEED_PIP_TIMEOUT` (default `600` seconds). The install is incomplete if
-the `scheduler` build-isolation dependency download times out; retry with
-network/mirror access or an offline wheelhouse (for example
-`PIP_NO_INDEX=1 PIP_FIND_LINKS=/path/to/wheels`), raising
-`TOKENSPEED_PIP_TIMEOUT` when needed.
+The script sources CANN's `set_env.sh`, creates a clean venv with
+`TOKENSPEED_PYTHON_BIN` (default `python3`), and installs the pinned,
+reproducible dependency set from
+[`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`](../../tokenspeed-kernel-npu/scripts/ascend-requirements.lock)
+with `--no-deps`. The lock pins `pytest==8.3.2`, avoiding the `pytest>=9`
+requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
+dependency; CANN's own `@ file://` packages are left to `set_env.sh`. Each pip
+step uses `TOKENSPEED_PIP_TIMEOUT` (default `600` seconds) and
+`TOKENSPEED_ASCEND_PYPI`; when `TOKENSPEED_WHEELHOUSE` is non-empty, pip also
+receives `--find-links "$TOKENSPEED_WHEELHOUSE"`.
 
-The script installs the Python dependencies and installs
-`tokenspeed-kernel-npu`, `tokenspeed-scheduler`, `tokenspeed-engine`,
-`tokenspeed-kernel/python`, and `python` from this checkout in editable mode.
-Verify the installed packages:
+For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
+`$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
+for PyTorch 2.14 ATen headers), exports it as `CC`, and prints its path. Export
+the same `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` in any shell that runs Triton
+JIT compilation or `test/ci_system/verify_triton_ascend.py`. Reuse this venv's
+Python (`$TOKENSPEED_VENV_DIR/bin/python`, or activate the venv) for subsequent
+serving commands.
+
+The script then removes stale `tokenspeed-engine` / `tokenspeed-scheduler` build
+outputs and reinstalls `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
+`tokenspeed-engine`, `tokenspeed-kernel/python`, and `python` from this checkout
+in editable mode with `--no-build-isolation --no-deps`. It fails unless all of
+the following pass: importing `tokenspeed`, `tokenspeed_kernel`,
+`tokenspeed_kernel_npu`, and `tokenspeed_engine`; verifying
+`tokenspeed-scheduler==0.1.58`; finding the three `tokenspeed-engine` native
+artifacts (`_native*.so`, `_host*.so`, `bin/ts-host`); `python -m
+tokenspeed.cli env`; and `test/ci_system/verify_triton_ascend.py`.
+
+To re-check manually with the venv interpreter:
 
 ```bash
-python -c "import tokenspeed, tokenspeed_kernel, tokenspeed_kernel_npu, tokenspeed_engine"
-python -c "import importlib.metadata as m; assert m.version('tokenspeed-scheduler') == '0.1.58'"
+"$TOKENSPEED_VENV_DIR/bin/python" -c "import tokenspeed, tokenspeed_kernel, tokenspeed_kernel_npu, tokenspeed_engine"
+"$TOKENSPEED_VENV_DIR/bin/python" -c "import importlib.metadata as m; assert m.version('tokenspeed-scheduler') == '0.1.58'"
 ```
 
-Verify the `tokenspeed-engine` native artifacts exist (`_native.abi3.so`,
-`_host.abi3.so`, `bin/ts-host`); rebuild them from source when missing:
+If a `tokenspeed-engine` native artifact is missing, rerun the installer against
+a fresh venv or rebuild with
+`"$TOKENSPEED_VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps -e ./tokenspeed-engine`.
+Do not substitute the PyPI `tokenspeed-engine` wheel: the published wheel lacks
+`SharedL2Config`, which the current runtime imports.
 
-```bash
-pip install -e ./tokenspeed-engine --no-build-isolation
-```
-
-Finally confirm that `python -m tokenspeed.cli env` succeeds after sourcing
-CANN and setting `PYTHONPATH` as shown in
-[Configure the environment](#configure-the-environment).
-
-Do not substitute the PyPI `tokenspeed-engine` wheel: the published wheel
-lacks `SharedL2Config`, which the current runtime imports.
+`test/ci_system/install_triton_ascend.sh` is kept for the other NPU recipes, but
+it is not the Llama-3.2 installer: it does not create a clean venv, use the
+pinned lock, generate the C++20 `CC` wrapper, or rebuild the engine/scheduler
+from source.
 
 ## Configure the environment
 
 ```bash
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
+export TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
+export CC="${TOKENSPEED_VENV_DIR}/bin/g++-cxx20"
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ```
 
 - `ASCEND_RT_VISIBLE_DEVICES` selects which physical NPU TokenSpeed sees.
   For two-card runs, expose two cards (for example `0,1`).
+- Export `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` whenever Triton JIT
+  compilation or `test/ci_system/verify_triton_ascend.py` runs; the installer
+  creates this wrapper for PyTorch 2.14's C++20 headers.
+- Reuse the installer venv's Python for serving and environment checks (for
+  example `source "$TOKENSPEED_VENV_DIR/bin/activate"`, or replace `python`
+  with `"$TOKENSPEED_VENV_DIR/bin/python"`).
 - Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the default
   `/usr/local/Ascend/cann-9.2.0` path.
 
@@ -130,13 +162,17 @@ a minimal hosts entry (for example `127.0.0.1 <hostname>`) or pass an explicit
 Check the environment:
 
 ```bash
-python -m tokenspeed.cli env
+"$TOKENSPEED_VENV_DIR/bin/python" -m tokenspeed.cli env
 ```
 
 The output should list the visible NPU and the dependency versions, and include
 the `ulimit -l (soft)` line.
 
 ## Start the server
+
+The commands below use `python` from the installer venv; activate it first with
+`source "$TOKENSPEED_VENV_DIR/bin/activate"` (or replace `python` with
+`"$TOKENSPEED_VENV_DIR/bin/python"`).
 
 ```bash
 ulimit -l unlimited
@@ -344,10 +380,12 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 
 ## Supported scope and known limitations
 
-- NPU runs unquantized BF16 original weights (leave `--quantization` unset)
-  with a BF16 KV cache (`--kv-cache-dtype auto` or `bfloat16`). Other
-  quantization formats and KV-cache precisions are rejected by NPU startup
-  validation.
+- The validated Llama-3.2 path runs unquantized BF16 original weights (leave
+  `--quantization` unset) with a BF16 KV cache (`--kv-cache-dtype auto` or
+  `bfloat16`); Llama-3.2 NPU startup validation rejects quantization formats
+  and other KV-cache precisions. Other NPU models keep their existing
+  quantization behavior (for example, the GPT-OSS recipe still uses
+  `--quantization mxfp4`).
 - `--load-format runai_streamer` is rejected on NPU. The CLI accepts `auto`,
   `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and `extensible`;
   NPU validation only rejects `runai_streamer`. This guide only exercises
@@ -388,6 +426,16 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `ascend_full` was exercised only through the portable Torch fallback
   (graph-safe, slower). The default command uses greedy decoding
   (`--sampling-backend greedy`).
+- Dense TP independent parallelism (`--dense-tp-size` different from
+  `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,
+  dense TP, and LM-head TP all at 2 (V3).
+- Observability validation covers `/metrics`, request statistics, and the
+  profiler module only; OTLP traces and `--kv-events-config` are not validated.
+- Overlap scheduling is covered on the default path; the disabled path
+  (`--disable-overlap-schedule`) is not separately validated.
+- Only Llama-3.2-1B-Instruct on Ascend 910B3 / A2 is validated; other model
+  sizes and Ascend generations are unverified. Performance and accuracy are not
+  validated.
 
 ## Troubleshooting
 
@@ -407,16 +455,23 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   entry (for example `127.0.0.1 <hostname>`) or pass an explicit
   `--dist-init-addr 127.0.0.1:<free-port>` (DP2 always requires it). For
   single-card local tests, use `--host 127.0.0.1`.
-- **Installation times out during the `scheduler` build-isolation download.**
-  Retry with network/mirror access or an offline wheelhouse
-  (`PIP_NO_INDEX=1 PIP_FIND_LINKS=/path/to/wheels`), and raise
-  `TOKENSPEED_PIP_TIMEOUT` (default 600 seconds) if needed.
+- **Installation times out or needs offline packages.** Raise
+  `TOKENSPEED_PIP_TIMEOUT` (default 600 seconds), set
+  `TOKENSPEED_WHEELHOUSE=/path/to/wheels` (passed to pip as `--find-links`),
+  and rerun `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` with a fresh
+  `TOKENSPEED_VENV_DIR` (delete the previous path first).
 - **`ModuleNotFoundError: No module named 'tokenspeed_engine._native'` or
   `ImportError: cannot import name 'SharedL2Config'`.** The environment is
   missing the locally built `tokenspeed-engine` artifacts or is using the PyPI
-  wheel. Run `pip install -e ./tokenspeed-engine --no-build-isolation` (or
-  re-run `test/ci_system/install_triton_ascend.sh` with
-  `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0`).
+  wheel. Rebuild with
+  `"$TOKENSPEED_VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps -e ./tokenspeed-engine`
+  or delete `$TOKENSPEED_VENV_DIR` and rerun
+  `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` with
+  `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0`.
+- **Triton compilation fails with `#error C++20 or later compatible compiler is
+  required to use ATen`.** Export
+  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` before running the server or
+  `test/ci_system/verify_triton_ascend.py`.
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.2.0/set_env.sh`),
   `ASCEND_RT_VISIBLE_DEVICES` is set, and `torch_npu` is installed in the
