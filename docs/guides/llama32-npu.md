@@ -65,8 +65,11 @@ reproducible dependency set from
 with `--no-deps`. The lock pins `pytest==8.3.2`, avoiding the `pytest>=9`
 requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
 dependency; CANN's own `@ file://` packages are left to `set_env.sh`. Each pip
-step uses `TOKENSPEED_PIP_TIMEOUT` (default `600` seconds) and
-`TOKENSPEED_ASCEND_PYPI`; when `TOKENSPEED_WHEELHOUSE` is non-empty, pip also
+step uses `TOKENSPEED_PIP_TIMEOUT` (default `600` seconds),
+`TOKENSPEED_PIP_INDEX_URL` (default
+`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
+passed as `--index-url`, and `TOKENSPEED_ASCEND_PYPI` passed as
+`--extra-index-url`; when `TOKENSPEED_WHEELHOUSE` is non-empty, pip also
 receives `--find-links "$TOKENSPEED_WHEELHOUSE"`.
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at

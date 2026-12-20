@@ -1195,8 +1195,11 @@ and without `torchvision`), generates the C++20 `CC` wrapper
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20`, rebuilds `tokenspeed-engine` and
 `tokenspeed-scheduler` from source, and verifies the imports, native artifacts,
 `tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
-exiting. `TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
-installs; delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
+exiting. Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
+(`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment) as
+`--index-url`, plus `TOKENSPEED_ASCEND_PYPI` as `--extra-index-url`;
+`TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
+installs. Delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
 Python for serving and export the same `CC` when running Triton JIT/verify. Do
 not substitute the PyPI `tokenspeed-engine` wheel: it lacks `SharedL2Config`,
 which the current runtime imports. See the

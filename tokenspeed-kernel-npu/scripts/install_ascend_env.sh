@@ -28,6 +28,7 @@ TOKENSPEED_CANN_ROOT="${TOKENSPEED_CANN_ROOT:-/usr/local/Ascend/cann-9.2.0}"
 TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
 TOKENSPEED_PYTHON_BIN="${TOKENSPEED_PYTHON_BIN:-python3}"
 TOKENSPEED_PIP_TIMEOUT="${TOKENSPEED_PIP_TIMEOUT:-600}"
+TOKENSPEED_PIP_INDEX_URL="${TOKENSPEED_PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}"
 TOKENSPEED_ASCEND_PYPI="${TOKENSPEED_ASCEND_PYPI:-https://mirrors.huaweicloud.com/ascend/repos/pypi}"
 TOKENSPEED_WHEELHOUSE="${TOKENSPEED_WHEELHOUSE:-}"
 export TOKENSPEED_CANN_ROOT
@@ -74,6 +75,7 @@ export CC="${VENV_DIR}/bin/g++-cxx20"
 
 PIP_ARGS=(
     --timeout "${TOKENSPEED_PIP_TIMEOUT}"
+    --index-url "${TOKENSPEED_PIP_INDEX_URL}"
     --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
 )
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
@@ -85,10 +87,10 @@ fi
     "setuptools==84.2.1" \
     "wheel==0.48.0" \
     "packaging==26.4" \
-    "cmake" \
+    "cmake==4.4.4" \
     "ninja==1.13.2" \
     "nanobind==3.1.0" \
-    "scikit-build-core" \
+    "scikit-build-core==1.2.0" \
     "pybind11==3.1.0" \
     "tokenspeed-spdlog==1.17.0"
 
