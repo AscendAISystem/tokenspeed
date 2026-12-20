@@ -41,7 +41,13 @@ try:
     import flash_ops  # noqa: F401
 
     _FLASH_OPS_AVAILABLE = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    # Only a missing ``flash_ops`` extension itself means the portable
+    # fallbacks should be used. A broken installation (a missing dependency
+    # inside ``flash_ops``, a failed import, or a load error) must surface
+    # instead of silently degrading.
+    if exc.name != "flash_ops":
+        raise
     _FLASH_OPS_AVAILABLE = False
     logger.warning(
         "flash_ops is unavailable; using the portable Torch sampling "
@@ -125,8 +131,18 @@ def _torch_fused_topk_topp_renorm(
         sorted_logits.masked_fill(~topk_mask, float("-inf")), dim=-1
     )
     top_p = top_ps.to(torch.float32).unsqueeze(1)
-    remove = kept.cumsum(dim=-1) - kept > top_p
-    kept = kept.masked_fill(remove, 0.0)
+    # Match torch_topk_topp_renorm: p >= 1 disables the top-p cutoff and
+    # 0 <= p < 1 keeps the smallest prefix whose cumulative mass reaches p.
+    # Shifting the inclusive cumulative sum avoids subtracting a probability
+    # from its own prefix (which can round a boundary back below top_p), so a
+    # prefix landing exactly on p does not keep an extra token. Position 0 is
+    # always kept, so p <= 0 still retains the first token.
+    cumulative = kept.cumsum(dim=-1)
+    cumulative_before = torch.cat(
+        (torch.zeros_like(cumulative[:, :1]), cumulative[:, :-1]), dim=-1
+    )
+    keep_mask = (top_p >= 1.0) | (cumulative_before < top_p) | (positions == 0)
+    kept = kept.masked_fill(~keep_mask, 0.0)
     kept = kept / kept.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)
     out = torch.zeros_like(logits)
     out.scatter_(1, order, kept)
@@ -207,8 +223,10 @@ def _torch_chain_speculative_sampling_target_only(
     ``p_i >= threshold_single``), stopping at the first rejection. The
     residual/bonus token is drawn with the final coin from
     ``target_probs[row, num_accepted]``, with the rejected draft lane zeroed
-    when a rejection occurred. All steps are tensor ops without host reads, so
-    the same code runs inside device graph capture.
+    when a rejection occurred. Like the native operator, only the accepted
+    prefix slots and the bonus slot are written; the unused tail of
+    ``predicts`` keeps the caller's original values. All steps are tensor ops
+    without host reads, so the same code runs inside device graph capture.
     """
     if candidates.ndim != 2:
         raise ValueError(f"candidates must be 2D, got {candidates.ndim}D")
@@ -296,21 +314,26 @@ def _torch_chain_speculative_sampling_target_only(
     accept_index[:bs].copy_(accept_vals)
     accept_token_num[:bs].copy_(num_accepted)
 
+    draft_slots = torch.zeros((bs, width), dtype=torch.int32, device=device)
+    draft_mask = torch.zeros((bs, width), dtype=torch.bool, device=device)
     if width > 1:
-        draft_tokens = torch.where(
+        draft_slots[:, : width - 1] = torch.where(
             active,
             drafts.to(torch.int32),
-            torch.zeros((bs, width - 1), dtype=torch.int32, device=device),
+            draft_slots[:, : width - 1],
         )
-        placeholder = torch.zeros((bs, 1), dtype=torch.int32, device=device)
-        out_mat = torch.cat([draft_tokens, placeholder], dim=1)
-    else:
-        out_mat = torch.zeros((bs, 1), dtype=torch.int32, device=device)
-    final_slots = base + num_accepted.to(torch.long)
-    out_flat = out_mat.reshape(-1).scatter(
+        draft_mask[:, : width - 1] = active
+    num_accepted_long = num_accepted.to(torch.long)
+    final_slots = base + num_accepted_long
+    out_flat = draft_slots.reshape(-1).scatter(
         0, final_slots, sampled.to(torch.int32)
     )
-    predicts_flat[: bs * width].copy_(out_flat)
+    columns = torch.arange(width, device=device, dtype=torch.long).unsqueeze(0)
+    write_mask = draft_mask | (
+        columns == num_accepted_long.unsqueeze(1)
+    )
+    existing = predicts_flat[: bs * width]
+    existing.copy_(torch.where(write_mask.reshape(-1), out_flat, existing))
 
 
 def fused_topk_topp_renorm(probs, top_ks, top_ps, *, out=None):
@@ -408,10 +431,11 @@ def verify_chain_greedy(
     )
 
 
-if _FLASH_OPS_AVAILABLE:
-    min_p_renorm_prob = torch.ops.custom.npu_min_p_renorm
-else:
-    min_p_renorm_prob = _torch_min_p_renorm_prob
+def min_p_renorm_prob(probs, min_p):
+    """Apply min-p renormalization through the native operator or fallback."""
+    if _FLASH_OPS_AVAILABLE:
+        return torch.ops.custom.npu_min_p_renorm(probs, min_p)
+    return _torch_min_p_renorm_prob(probs, min_p)
 
 
 __all__ = [
