@@ -82,17 +82,33 @@ if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
     PIP_ARGS+=(--find-links "${TOKENSPEED_WHEELHOUSE}")
 fi
 
-"${VENV_PYTHON}" -m pip install \
-    "${PIP_ARGS[@]}" \
-    "setuptools==84.2.1" \
-    "wheel==0.48.0" \
-    "packaging==26.4" \
-    "cmake==4.4.4" \
-    "ninja==1.13.2" \
-    "nanobind==3.1.0" \
-    "scikit-build-core==1.2.0" \
-    "pybind11==3.1.0" \
-    "tokenspeed-spdlog==1.17.0"
+if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
+    "${VENV_PYTHON}" -m pip install \
+        --no-index \
+        --no-deps \
+        --find-links "${TOKENSPEED_WHEELHOUSE}" \
+        "setuptools==84.2.1" \
+        "wheel==0.48.0" \
+        "packaging==26.4" \
+        "cmake==4.4.4" \
+        "ninja==1.13.2" \
+        "nanobind==3.1.0" \
+        "scikit-build-core==1.2.0" \
+        "pathspec==1.1.1" \
+        "pybind11==3.1.0"
+else
+    "${VENV_PYTHON}" -m pip install \
+        "${PIP_ARGS[@]}" \
+        "setuptools==84.2.1" \
+        "wheel==0.48.0" \
+        "packaging==26.4" \
+        "cmake==4.4.4" \
+        "ninja==1.13.2" \
+        "nanobind==3.1.0" \
+        "scikit-build-core==1.2.0" \
+        "pybind11==3.1.0" \
+        "tokenspeed-spdlog==1.17.0"
+fi
 
 LOCK_FILE="${SCRIPT_DIR}/ascend-requirements.lock"
 if [[ ! -r "${LOCK_FILE}" ]]; then
@@ -103,10 +119,67 @@ fi
 # The lock pins the validated PyPI set (pytest 8.3.2, no pytest>=9, no
 # torchvision, no CANN file:// wheels). --no-deps keeps the editable package
 # metadata from dragging in pytest>=9 or torchvision.
-"${VENV_PYTHON}" -m pip install \
-    "${PIP_ARGS[@]}" \
-    --no-deps \
-    -r "${LOCK_FILE}"
+if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
+    LOCAL_LOCK="${VENV_DIR}/local.lock"
+    REMOTE_LOCK="${VENV_DIR}/remote.lock"
+    "${VENV_PYTHON}" - "${LOCK_FILE}" "${TOKENSPEED_WHEELHOUSE}" "${LOCAL_LOCK}" "${REMOTE_LOCK}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+lock_path, wheelhouse, local_path, remote_path = sys.argv[1:5]
+
+
+def norm(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", value).lower()
+
+
+wheel_keys = set()
+for entry in Path(wheelhouse).iterdir():
+    if not entry.is_file() or entry.suffix != ".whl":
+        continue
+    parts = entry.name[:-4].split("-")
+    if len(parts) >= 5:
+        wheel_keys.add((norm(parts[0]), norm(parts[1])))
+
+local_lines = []
+remote_lines = []
+for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    name, sep, version = line.partition("==")
+    if sep and (norm(name), norm(version)) in wheel_keys:
+        local_lines.append(line)
+    else:
+        remote_lines.append(line)
+
+Path(local_path).write_text(
+    "".join(f"{line}\n" for line in local_lines), encoding="utf-8"
+)
+Path(remote_path).write_text(
+    "".join(f"{line}\n" for line in remote_lines), encoding="utf-8"
+)
+PY
+    if [[ -s "${LOCAL_LOCK}" ]]; then
+        "${VENV_PYTHON}" -m pip install \
+            --no-deps \
+            --no-index \
+            --find-links "${TOKENSPEED_WHEELHOUSE}" \
+            -r "${LOCAL_LOCK}"
+    fi
+    if [[ -s "${REMOTE_LOCK}" ]]; then
+        "${VENV_PYTHON}" -m pip install \
+            "${PIP_ARGS[@]}" \
+            --no-deps \
+            -r "${REMOTE_LOCK}"
+    fi
+else
+    "${VENV_PYTHON}" -m pip install \
+        "${PIP_ARGS[@]}" \
+        --no-deps \
+        -r "${LOCK_FILE}"
+fi
 
 # Rebuild the local native extensions from source.
 rm -rf "${REPO_ROOT}/tokenspeed-engine/target"
