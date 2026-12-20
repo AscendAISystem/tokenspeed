@@ -202,6 +202,7 @@ else
 fi
 
 # Rebuild the local native extensions from source.
+unset CC CXX CFLAGS CXXFLAGS
 rm -rf "${REPO_ROOT}/tokenspeed-engine/target"
 rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_native"*.so
 rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_host"*.so
