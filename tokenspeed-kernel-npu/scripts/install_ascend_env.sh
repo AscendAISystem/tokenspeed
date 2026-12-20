@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+
+TOKENSPEED_CANN_ROOT="${TOKENSPEED_CANN_ROOT:-/usr/local/Ascend/cann-9.2.0}"
+TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
+TOKENSPEED_PYTHON_BIN="${TOKENSPEED_PYTHON_BIN:-python3}"
+TOKENSPEED_PIP_TIMEOUT="${TOKENSPEED_PIP_TIMEOUT:-600}"
+TOKENSPEED_ASCEND_PYPI="${TOKENSPEED_ASCEND_PYPI:-https://mirrors.huaweicloud.com/ascend/repos/pypi}"
+TOKENSPEED_WHEELHOUSE="${TOKENSPEED_WHEELHOUSE:-}"
+export TOKENSPEED_CANN_ROOT
+export TOKENSPEED_KERNEL_BACKEND="${TOKENSPEED_KERNEL_BACKEND:-npu}"
+
+if [[ -e "${TOKENSPEED_VENV_DIR}" ]]; then
+    echo "Refusing to reuse existing venv: ${TOKENSPEED_VENV_DIR}" >&2
+    echo "Remove it first, or set TOKENSPEED_VENV_DIR to a fresh path." >&2
+    exit 1
+fi
+
+if [[ ! -r "${TOKENSPEED_CANN_ROOT}/set_env.sh" ]]; then
+    echo "CANN environment script not found: ${TOKENSPEED_CANN_ROOT}/set_env.sh" >&2
+    exit 1
+fi
+
+# shellcheck disable=SC1091
+set +u
+source "${TOKENSPEED_CANN_ROOT}/set_env.sh"
+set -u
+
+"${TOKENSPEED_PYTHON_BIN}" -m venv "${TOKENSPEED_VENV_DIR}"
+VENV_DIR="${TOKENSPEED_VENV_DIR}"
+VENV_PYTHON="${VENV_DIR}/bin/python"
+
+# Triton-Ascend compiles its launcher stub with -std=c++17, while PyTorch 2.14
+# ATen headers require C++20. Rewrite that flag in a wrapper and point CC at it.
+CC_WRAPPER="${VENV_DIR}/bin/g++-cxx20"
+cat > "${CC_WRAPPER}" <<'WRAPPER'
+#!/usr/bin/env bash
+set -e
+args=()
+for arg in "$@"; do
+    if [[ "${arg}" == "-std=c++17" ]]; then
+        args+=("-std=c++20")
+    else
+        args+=("${arg}")
+    fi
+done
+exec /usr/bin/g++ "${args[@]}"
+WRAPPER
+chmod +x "${CC_WRAPPER}"
+export CC="${VENV_DIR}/bin/g++-cxx20"
+
+PIP_ARGS=(
+    --timeout "${TOKENSPEED_PIP_TIMEOUT}"
+    --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
+)
+if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
+    PIP_ARGS+=(--find-links "${TOKENSPEED_WHEELHOUSE}")
+fi
+
+"${VENV_PYTHON}" -m pip install \
+    "${PIP_ARGS[@]}" \
+    "setuptools==84.2.1" \
+    "wheel==0.48.0" \
+    "packaging==26.4" \
+    "cmake" \
+    "ninja==1.13.2" \
+    "nanobind==3.1.0" \
+    "scikit-build-core" \
+    "pybind11==3.1.0" \
+    "tokenspeed-spdlog==1.17.0"
+
+LOCK_FILE="${SCRIPT_DIR}/ascend-requirements.lock"
+if [[ ! -r "${LOCK_FILE}" ]]; then
+    echo "Dependency lock not found: ${LOCK_FILE}" >&2
+    exit 1
+fi
+
+# The lock pins the validated PyPI set (pytest 8.3.2, no pytest>=9, no
+# torchvision, no CANN file:// wheels). --no-deps keeps the editable package
+# metadata from dragging in pytest>=9 or torchvision.
+"${VENV_PYTHON}" -m pip install \
+    "${PIP_ARGS[@]}" \
+    --no-deps \
+    -r "${LOCK_FILE}"
+
+# Rebuild the local native extensions from source.
+rm -rf "${REPO_ROOT}/tokenspeed-engine/target"
+rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_native"*.so
+rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_host"*.so
+rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/bin/ts-host"
+rm -rf "${REPO_ROOT}/tokenspeed-scheduler/build"
+
+for pkg_dir in \
+    "${REPO_ROOT}/tokenspeed-kernel-npu" \
+    "${REPO_ROOT}/tokenspeed-scheduler" \
+    "${REPO_ROOT}/tokenspeed-engine" \
+    "${REPO_ROOT}/tokenspeed-kernel/python" \
+    "${REPO_ROOT}/python"; do
+    if [[ ! -d "${pkg_dir}" ]]; then
+        echo "Missing in-repo package directory: ${pkg_dir}" >&2
+        exit 1
+    fi
+    "${VENV_PYTHON}" -m pip install \
+        "${PIP_ARGS[@]}" \
+        --no-build-isolation \
+        --no-deps \
+        -e "${pkg_dir}"
+done
+
+export PYTHONPATH="${REPO_ROOT}/python:${REPO_ROOT}/tokenspeed-kernel/python:${REPO_ROOT}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+export TOKENSPEED_CANN_ROOT
+export TOKENSPEED_KERNEL_BACKEND
+export CC="${CC_WRAPPER}"
+
+"${VENV_PYTHON}" -c "import tokenspeed, tokenspeed_kernel, tokenspeed_kernel_npu, tokenspeed_engine"
+"${VENV_PYTHON}" -c "import importlib.metadata as m; assert m.version('tokenspeed-scheduler') == '0.1.58', m.version('tokenspeed-scheduler')"
+
+ENGINE_PKG="${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine"
+if ! compgen -G "${ENGINE_PKG}/_native*.so" >/dev/null; then
+    echo "Missing tokenspeed-engine native artifact: ${ENGINE_PKG}/_native*.so" >&2
+    exit 1
+fi
+if ! compgen -G "${ENGINE_PKG}/_host*.so" >/dev/null; then
+    echo "Missing tokenspeed-engine host artifact: ${ENGINE_PKG}/_host*.so" >&2
+    exit 1
+fi
+if [[ ! -e "${ENGINE_PKG}/bin/ts-host" ]]; then
+    echo "Missing tokenspeed-engine host binary: ${ENGINE_PKG}/bin/ts-host" >&2
+    exit 1
+fi
+
+"${VENV_PYTHON}" -m tokenspeed.cli env
+"${VENV_PYTHON}" "${REPO_ROOT}/test/ci_system/verify_triton_ascend.py"
+
+echo "Venv path: ${VENV_DIR}"
+echo "C++20 compiler wrapper: ${CC_WRAPPER}"
+echo "Ascend environment ready"
