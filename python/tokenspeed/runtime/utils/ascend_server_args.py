@@ -23,12 +23,22 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from tokenspeed_kernel.platform import current_platform
 
 logger = logging.getLogger(__name__)
 
 _warned_generations: set[str] = set()
+
+_LLAMA32_MODEL_RE = re.compile(r"llama[-_. ]?3\.2(?![0-9])", re.IGNORECASE)
+
+
+def _is_llama32_model(model: object) -> bool:
+    """Identify Llama-3.2 checkpoints from a model name or local path."""
+    if not isinstance(model, str):
+        return False
+    return _LLAMA32_MODEL_RE.search(model) is not None
 
 
 def _warn_unvalidated_generation(platform) -> None:
@@ -65,24 +75,27 @@ def validate_ascend_server_args(args) -> None:
             f"got base_gpu_id={args.base_gpu_id}"
         )
 
-    # Ascend NPU serves BF16 original weights and a BF16 KV cache.
-    if args.quantization not in (None, "unquant"):
-        raise ValueError(
-            "NPU runs BF16 original weights (--quantization disabled): "
-            f"got --quantization {args.quantization!r}"
-        )
-    if args.kv_cache_dtype not in ("auto", "bfloat16"):
-        raise ValueError(
-            "NPU uses a BF16 KV cache: --kv-cache-dtype must be auto or "
-            f"bfloat16, got {args.kv_cache_dtype!r}"
-        )
-    if args.kv_cache_quant_method != "none":
-        raise ValueError(
-            "NPU uses a BF16 KV cache: --kv-cache-quant-method must be "
-            f"none, got {args.kv_cache_quant_method!r}"
-        )
-    if args.load_format == "runai_streamer":
-        raise ValueError(
-            "NPU does not enable --load-format runai_streamer: use auto, "
-            "safetensors, pt, or dummy"
-        )
+    # The validated Llama-3.2 Ascend path serves BF16 original weights and a
+    # BF16 KV cache. Other NPU models keep their existing behaviour (for
+    # example GPT-OSS serves --quantization mxfp4).
+    if _is_llama32_model(getattr(args, "model", None)):
+        if args.quantization not in (None, "unquant"):
+            raise ValueError(
+                "NPU runs BF16 original weights (--quantization disabled): "
+                f"got --quantization {args.quantization!r}"
+            )
+        if args.kv_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError(
+                "NPU uses a BF16 KV cache: --kv-cache-dtype must be auto or "
+                f"bfloat16, got {args.kv_cache_dtype!r}"
+            )
+        if args.kv_cache_quant_method != "none":
+            raise ValueError(
+                "NPU uses a BF16 KV cache: --kv-cache-quant-method must be "
+                f"none, got {args.kv_cache_quant_method!r}"
+            )
+        if args.load_format == "runai_streamer":
+            raise ValueError(
+                "NPU does not enable --load-format runai_streamer: use auto, "
+                "safetensors, pt, or dummy"
+            )
