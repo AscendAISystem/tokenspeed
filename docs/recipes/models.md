@@ -1144,6 +1144,8 @@ rm -rf /tmp/tokenspeed-ascend-venv
 tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
+# Only for Triton JIT compilation / verify_triton_ascend.py; do not export CC
+# during installation or tokenspeed-engine/scheduler builds.
 export CC=/tmp/tokenspeed-ascend-venv/bin/g++-cxx20
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ulimit -l unlimited
@@ -1191,18 +1193,22 @@ notes.
 
 The installer creates a clean venv, installs the pinned lock
 (`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`, with `pytest==8.3.2`
-and without `torchvision`), generates the C++20 `CC` wrapper
+and without `torchvision`), generates the C++20 compiler wrapper
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20`, rebuilds `tokenspeed-engine` and
 `tokenspeed-scheduler` from source, and verifies the imports, native artifacts,
 `tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
-exiting. Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
+exiting. Use `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton
+JIT compilation or `test/ci_system/verify_triton_ascend.py`; do not export `CC`
+during installation or while building `tokenspeed-engine` /
+`tokenspeed-scheduler`, because their C sources must compile with the default
+compiler (the g++ wrapper breaks C compilation). Pip uses
+`TOKENSPEED_PIP_INDEX_URL` by default
 (`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment) as
 `--index-url`, plus `TOKENSPEED_ASCEND_PYPI` as `--extra-index-url`;
 `TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
 installs. Delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
-Python for serving and export the same `CC` when running Triton JIT/verify. Do
-not substitute the PyPI `tokenspeed-engine` wheel: it lacks `SharedL2Config`,
-which the current runtime imports. See the
+Python for serving. Do not substitute the PyPI `tokenspeed-engine` wheel: it
+lacks `SharedL2Config`, which the current runtime imports. See the
 [guide](../guides/llama32-npu.md#install-the-ascend-dependencies) for
 installation details.
 

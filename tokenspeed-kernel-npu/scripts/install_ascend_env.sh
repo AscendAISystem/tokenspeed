@@ -55,7 +55,9 @@ VENV_DIR="${TOKENSPEED_VENV_DIR}"
 VENV_PYTHON="${VENV_DIR}/bin/python"
 
 # Triton-Ascend compiles its launcher stub with -std=c++17, while PyTorch 2.14
-# ATen headers require C++20. Rewrite that flag in a wrapper and point CC at it.
+# ATen headers require C++20. Generate a wrapper for Triton only; do not export
+# CC globally because C sources in engine/scheduler builds need the default
+# compiler.
 CC_WRAPPER="${VENV_DIR}/bin/g++-cxx20"
 cat > "${CC_WRAPPER}" <<'WRAPPER'
 #!/usr/bin/env bash
@@ -71,7 +73,6 @@ done
 exec /usr/bin/g++ "${args[@]}"
 WRAPPER
 chmod +x "${CC_WRAPPER}"
-export CC="${VENV_DIR}/bin/g++-cxx20"
 
 PIP_ARGS=(
     --timeout "${TOKENSPEED_PIP_TIMEOUT}"
@@ -227,7 +228,6 @@ done
 export PYTHONPATH="${REPO_ROOT}/python:${REPO_ROOT}/tokenspeed-kernel/python:${REPO_ROOT}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 export TOKENSPEED_CANN_ROOT
 export TOKENSPEED_KERNEL_BACKEND
-export CC="${CC_WRAPPER}"
 
 "${VENV_PYTHON}" -c "import tokenspeed, tokenspeed_kernel, tokenspeed_kernel_npu, tokenspeed_engine"
 "${VENV_PYTHON}" -c "import importlib.metadata as m; assert m.version('tokenspeed-scheduler') == '0.1.58', m.version('tokenspeed-scheduler')"
@@ -247,8 +247,8 @@ if [[ ! -e "${ENGINE_PKG}/bin/ts-host" ]]; then
 fi
 
 "${VENV_PYTHON}" -m tokenspeed.cli env
-"${VENV_PYTHON}" "${REPO_ROOT}/test/ci_system/verify_triton_ascend.py"
+CC="${CC_WRAPPER}" "${VENV_PYTHON}" "${REPO_ROOT}/test/ci_system/verify_triton_ascend.py"
 
 echo "Venv path: ${VENV_DIR}"
-echo "C++20 compiler wrapper: ${CC_WRAPPER}"
+echo "C++20 compiler wrapper (export CC for Triton JIT/verify): ${CC_WRAPPER}"
 echo "Ascend environment ready"

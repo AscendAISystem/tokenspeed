@@ -74,11 +74,15 @@ receives `--find-links "$TOKENSPEED_WHEELHOUSE"`.
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
-for PyTorch 2.14 ATen headers), exports it as `CC`, and prints its path. Export
-the same `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` in any shell that runs Triton
-JIT compilation or `test/ci_system/verify_triton_ascend.py`. Reuse this venv's
-Python (`$TOKENSPEED_VENV_DIR/bin/python`, or activate the venv) for subsequent
-serving commands.
+for PyTorch 2.14 ATen headers) and prints its path. Use
+`CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton JIT
+compilation or `test/ci_system/verify_triton_ascend.py` (the installer prefixes
+only that verification command with `CC`). Do not export `CC` during
+installation or while building `tokenspeed-engine` / `tokenspeed-scheduler`:
+their C sources must compile with the default compiler, and using the g++
+wrapper breaks C compilation. Reuse this venv's Python
+(`$TOKENSPEED_VENV_DIR/bin/python`, or activate the venv) for subsequent serving
+commands.
 
 The script then removes stale `tokenspeed-engine` / `tokenspeed-scheduler` build
 outputs and reinstalls `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
@@ -114,15 +118,20 @@ from source.
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
+# Only for Triton JIT compilation / verify_triton_ascend.py; do not export CC
+# during installation or tokenspeed-engine/scheduler builds.
 export CC="${TOKENSPEED_VENV_DIR}/bin/g++-cxx20"
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ```
 
 - `ASCEND_RT_VISIBLE_DEVICES` selects which physical NPU TokenSpeed sees.
   For two-card runs, expose two cards (for example `0,1`).
-- Export `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` whenever Triton JIT
-  compilation or `test/ci_system/verify_triton_ascend.py` runs; the installer
-  creates this wrapper for PyTorch 2.14's C++20 headers.
+- Export `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton
+  JIT compilation or `test/ci_system/verify_triton_ascend.py`; the installer
+  creates this wrapper for PyTorch 2.14's C++20 headers. Do not export `CC`
+  during installation or while building `tokenspeed-engine` /
+  `tokenspeed-scheduler`, because their C sources must use the default
+  compiler (the g++ wrapper breaks C compilation).
 - Reuse the installer venv's Python for serving and environment checks (for
   example `source "$TOKENSPEED_VENV_DIR/bin/activate"`, or replace `python`
   with `"$TOKENSPEED_VENV_DIR/bin/python"`).
@@ -473,8 +482,9 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0`.
 - **Triton compilation fails with `#error C++20 or later compatible compiler is
   required to use ATen`.** Export
-  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` before running the server or
-  `test/ci_system/verify_triton_ascend.py`.
+  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` for the Triton JIT compilation or
+  `test/ci_system/verify_triton_ascend.py` command only; do not export it during
+  installation or engine/scheduler builds.
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.2.0/set_env.sh`),
   `ASCEND_RT_VISIBLE_DEVICES` is set, and `torch_npu` is installed in the
