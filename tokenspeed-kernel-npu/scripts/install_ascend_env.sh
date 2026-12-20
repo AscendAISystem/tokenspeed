@@ -77,6 +77,7 @@ PIP_ARGS=(
     --timeout "${TOKENSPEED_PIP_TIMEOUT}"
     --index-url "${TOKENSPEED_PIP_INDEX_URL}"
     --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
+    --no-compile
 )
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
     PIP_ARGS+=(--find-links "${TOKENSPEED_WHEELHOUSE}")
@@ -118,11 +119,12 @@ fi
 
 # The lock pins the validated PyPI set (pytest 8.3.2, no pytest>=9, no
 # torchvision, no CANN file:// wheels). --no-deps keeps the editable package
-# metadata from dragging in pytest>=9 or torchvision.
-if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
-    LOCAL_LOCK="${VENV_DIR}/local.lock"
-    REMOTE_LOCK="${VENV_DIR}/remote.lock"
-    "${VENV_PYTHON}" - "${LOCK_FILE}" "${TOKENSPEED_WHEELHOUSE}" "${LOCAL_LOCK}" "${REMOTE_LOCK}" <<'PY'
+# metadata from dragging in pytest>=9 or torchvision. triton_ascend is
+# installed separately after the rest of the lock so its files overwrite
+# triton==3.5.0 instead of being unpacked in the same pip transaction.
+LOCAL_LOCK="${VENV_DIR}/local.lock"
+REMOTE_LOCK="${VENV_DIR}/remote.lock"
+TRITON_ASCEND_LOCAL="$("${VENV_PYTHON}" - "${LOCK_FILE}" "${TOKENSPEED_WHEELHOUSE}" "${LOCAL_LOCK}" "${REMOTE_LOCK}" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -134,13 +136,15 @@ def norm(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).lower()
 
 
+triton_ascend_key = (norm("triton_ascend"), norm("3.2.1"))
 wheel_keys = set()
-for entry in Path(wheelhouse).iterdir():
-    if not entry.is_file() or entry.suffix != ".whl":
-        continue
-    parts = entry.name[:-4].split("-")
-    if len(parts) >= 5:
-        wheel_keys.add((norm(parts[0]), norm(parts[1])))
+if wheelhouse:
+    for entry in Path(wheelhouse).iterdir():
+        if not entry.is_file() or entry.suffix != ".whl":
+            continue
+        parts = entry.name[:-4].split("-")
+        if len(parts) >= 5:
+            wheel_keys.add((norm(parts[0]), norm(parts[1])))
 
 local_lines = []
 remote_lines = []
@@ -149,7 +153,10 @@ for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
     if not line or line.startswith("#"):
         continue
     name, sep, version = line.partition("==")
-    if sep and (norm(name), norm(version)) in wheel_keys:
+    key = (norm(name), norm(version)) if sep else None
+    if key == triton_ascend_key:
+        continue
+    if key is not None and key in wheel_keys:
         local_lines.append(line)
     else:
         remote_lines.append(line)
@@ -160,25 +167,37 @@ Path(local_path).write_text(
 Path(remote_path).write_text(
     "".join(f"{line}\n" for line in remote_lines), encoding="utf-8"
 )
+print("1" if triton_ascend_key in wheel_keys else "0")
 PY
-    if [[ -s "${LOCAL_LOCK}" ]]; then
-        "${VENV_PYTHON}" -m pip install \
-            --no-deps \
-            --no-index \
-            --find-links "${TOKENSPEED_WHEELHOUSE}" \
-            -r "${LOCAL_LOCK}"
-    fi
-    if [[ -s "${REMOTE_LOCK}" ]]; then
-        "${VENV_PYTHON}" -m pip install \
-            "${PIP_ARGS[@]}" \
-            --no-deps \
-            -r "${REMOTE_LOCK}"
-    fi
+)"
+
+if [[ -s "${LOCAL_LOCK}" ]]; then
+    "${VENV_PYTHON}" -m pip install \
+        --no-deps \
+        --no-index \
+        --find-links "${TOKENSPEED_WHEELHOUSE}" \
+        -r "${LOCAL_LOCK}"
+fi
+if [[ -s "${REMOTE_LOCK}" ]]; then
+    "${VENV_PYTHON}" -m pip install \
+        "${PIP_ARGS[@]}" \
+        --no-deps \
+        -r "${REMOTE_LOCK}"
+fi
+
+# Install Triton-Ascend last so its patched triton/_C/libtriton.so overwrites
+# the one from triton==3.5.0.
+if [[ "${TRITON_ASCEND_LOCAL}" == "1" ]]; then
+    "${VENV_PYTHON}" -m pip install \
+        --no-deps \
+        --no-index \
+        --find-links "${TOKENSPEED_WHEELHOUSE}" \
+        "triton-ascend==3.2.1"
 else
     "${VENV_PYTHON}" -m pip install \
         "${PIP_ARGS[@]}" \
         --no-deps \
-        -r "${LOCK_FILE}"
+        "triton-ascend==3.2.1"
 fi
 
 # Rebuild the local native extensions from source.
