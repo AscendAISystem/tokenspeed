@@ -1,0 +1,148 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Scope the Llama-3.2 Ascend serving contract to Llama-3.2 models."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+_NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
+requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires Ascend NPU")
+
+from tokenspeed.runtime.utils.ascend_server_args import (
+    _is_llama32_model,
+    validate_ascend_server_args,
+)
+from tokenspeed.runtime.utils.server_args import ServerArgs
+
+_LLAMA32_NAME = "Llama-3.2-1B-Instruct"
+_LLAMA32_PATH = "/home/model_weights/Llama-3.2-1B-Instruct"
+_GPT_OSS = "openai/gpt-oss-20b"
+
+
+def _npu_args(model: str, **overrides) -> ServerArgs:
+    kwargs = {
+        "model": model,
+        "device": "npu",
+        "disable_pdl": True,
+        "attention_backend": "mha",
+        "max_num_seqs": 1,
+    }
+    kwargs.update(overrides)
+    return ServerArgs(**kwargs)
+
+
+@requires_npu
+def test_gpt_oss_mxfp4_server_args_constructs():
+    args = ServerArgs(
+        model="openai/gpt-oss-20b",
+        device="npu",
+        disable_pdl=True,
+        attention_backend="mha",
+        max_num_seqs=1,
+        quantization="mxfp4",
+        kv_cache_dtype="auto",
+        dtype="bfloat16",
+    )
+    assert args.device == "npu"
+    assert args.quantization == "mxfp4"
+    assert args.kv_cache_dtype == "auto"
+    assert args.dtype == "bfloat16"
+    assert validate_ascend_server_args(args) is None
+
+
+@requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH])
+@pytest.mark.parametrize("quantization", ["fp8", "mxfp4"])
+def test_llama32_rejects_quantization(model, quantization):
+    with pytest.raises(ValueError, match="quantization"):
+        _npu_args(model, quantization=quantization)
+
+
+@requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH])
+def test_llama32_rejects_fp8_kv_cache_dtype(model):
+    with pytest.raises(ValueError, match="kv-cache-dtype"):
+        _npu_args(model, kv_cache_dtype="fp8_e4m3")
+
+
+@requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH])
+def test_llama32_rejects_kv_cache_quant_method(model):
+    with pytest.raises(ValueError, match="kv-cache-quant-method"):
+        _npu_args(model, kv_cache_quant_method="fp8")
+
+
+@requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH])
+def test_llama32_rejects_runai_streamer(model):
+    with pytest.raises(ValueError, match="runai_streamer"):
+        _npu_args(model, load_format="runai_streamer")
+
+
+@requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH, "llama3.2"])
+def test_llama32_accepts_bf16_configuration(model):
+    args = _npu_args(
+        model,
+        dtype="bfloat16",
+        kv_cache_dtype="auto",
+        load_format="auto",
+    )
+    assert args.model == model
+    assert args.quantization is None
+    assert args.kv_cache_dtype == "auto"
+    assert args.kv_cache_quant_method == "none"
+    assert args.load_format == "auto"
+    assert validate_ascend_server_args(args) is None
+
+
+@requires_npu
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"kv_cache_dtype": "fp8_e4m3"},
+        {"kv_cache_quant_method": "fp8"},
+        {"load_format": "runai_streamer"},
+    ],
+)
+def test_gpt_oss_bypasses_llama32_only_limits(overrides):
+    args = _npu_args(_GPT_OSS, dtype="bfloat16", **overrides)
+    assert args.model == _GPT_OSS
+    for key, value in overrides.items():
+        assert getattr(args, key) == value
+    assert validate_ascend_server_args(args) is None
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("Llama-3.2-1B-Instruct", True),
+        ("/home/model_weights/Llama-3.2-1B-Instruct", True),
+        ("llama3.2", True),
+        ("LLAMA-3.2-1B-INSTRUCT", True),
+        ("Llama-3.1-8B-Instruct", False),
+        ("openai/gpt-oss-20b", False),
+    ],
+)
+def test_is_llama32_model(model, expected):
+    assert _is_llama32_model(model) is expected
