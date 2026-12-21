@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +32,7 @@ import torch
 _NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
 requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires Ascend NPU")
 
+from tokenspeed.runtime.utils import ascend_server_args
 from tokenspeed.runtime.utils.ascend_server_args import (
     _is_llama32_model,
     validate_ascend_server_args,
@@ -39,6 +42,32 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 _LLAMA32_NAME = "Llama-3.2-1B-Instruct"
 _LLAMA32_PATH = "/home/model_weights/Llama-3.2-1B-Instruct"
 _GPT_OSS = "openai/gpt-oss-20b"
+
+
+def _platform(*, generation: str = "a2", device_count: int = 8):
+    return SimpleNamespace(
+        is_npu=True,
+        is_ascend_a2=generation == "a2",
+        generation=generation,
+        device_count=device_count,
+    )
+
+
+def _set_platform(
+    monkeypatch: pytest.MonkeyPatch, *, generation: str, device_count: int = 8
+) -> None:
+    monkeypatch.setattr(
+        ascend_server_args,
+        "current_platform",
+        lambda: _platform(generation=generation, device_count=device_count),
+    )
+    monkeypatch.setattr(ascend_server_args, "_warned_generations", set())
+
+
+@pytest.fixture(autouse=True)
+def _a2_platform(monkeypatch):
+    """Default every test to a deterministic A2 platform with 8 devices."""
+    _set_platform(monkeypatch, generation="a2", device_count=8)
 
 
 def _npu_args(model: str, **overrides) -> ServerArgs:
@@ -134,7 +163,8 @@ def test_npu_rejects_invalid_gpu_id_step():
 
 
 @requires_npu
-def test_npu_rejects_base_gpu_id_rank_overflow():
+def test_npu_rejects_base_gpu_id_rank_overflow(monkeypatch):
+    _set_platform(monkeypatch, generation="a2", device_count=2)
     args = SimpleNamespace(
         model=_LLAMA32_NAME,
         base_gpu_id=1,
@@ -167,6 +197,58 @@ def test_gpt_oss_bypasses_llama32_only_limits(overrides):
     assert validate_ascend_server_args(args) is None
 
 
+@pytest.mark.parametrize("generation", ["a3", "a5"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"kv_cache_dtype": "fp8_e4m3"},
+        {"quantization": "fp8"},
+        {"kv_cache_quant_method": "fp8"},
+        {"load_format": "runai_streamer"},
+        {"dtype": "float16"},
+        {"gpu_id_step": 0},
+        {"base_gpu_id": -1},
+        {
+            "base_gpu_id": 4,
+            "mapping": SimpleNamespace(nprocs_per_node=8),
+        },
+    ],
+)
+def test_non_a2_generation_skips_validation_and_warns_once(
+    monkeypatch, caplog, generation, overrides
+):
+    _set_platform(monkeypatch, generation=generation, device_count=1)
+    values = {
+        "model": _LLAMA32_NAME,
+        "base_gpu_id": 0,
+        "gpu_id_step": 1,
+        "mapping": SimpleNamespace(nprocs_per_node=4),
+        "dtype": "bfloat16",
+        "quantization": None,
+        "kv_cache_dtype": "auto",
+        "kv_cache_quant_method": "none",
+        "load_format": "auto",
+    }
+    values.update(overrides)
+    args = SimpleNamespace(**values)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=ascend_server_args.__name__):
+        assert validate_ascend_server_args(args) is None
+        assert validate_ascend_server_args(args) is None
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and record.name == ascend_server_args.__name__
+    ]
+    assert len(warnings) == 1
+    assert generation in warnings[0]
+    assert "skipped" in warnings[0]
+    assert ascend_server_args._warned_generations == {generation}
+
+
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
@@ -178,7 +260,48 @@ def test_gpt_oss_bypasses_llama32_only_limits(overrides):
         ("openai/gpt-oss-20b", False),
         ("/data/llama-3.2-tests/gpt-oss-20b", False),
         ("meta-llama/Llama-3.2-1B-Instruct", True),
+        ("notllama-3.2", False),
     ],
 )
 def test_is_llama32_model(model, expected):
     assert _is_llama32_model(model) is expected
+
+
+def test_is_llama32_model_probes_local_checkpoint_config(tmp_path):
+    renamed = tmp_path / "renamed-checkpoint"
+    renamed.mkdir()
+    (renamed / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _is_llama32_model(str(renamed)) is True
+
+
+def test_is_llama32_model_falls_back_to_basename_on_bad_config(tmp_path):
+    bad_config = tmp_path / "renamed-bad"
+    bad_config.mkdir()
+    (bad_config / "config.json").write_text("{not json", encoding="utf-8")
+    assert _is_llama32_model(str(bad_config)) is False
+
+    llama_named = tmp_path / "Llama-3.2-local"
+    llama_named.mkdir()
+    (llama_named / "config.json").write_text("{not json", encoding="utf-8")
+    assert _is_llama32_model(str(llama_named)) is True
+
+    other = tmp_path / "other-checkpoint"
+    other.mkdir()
+    (other / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["MistralForCausalLM"],
+                "model_type": "mistral",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _is_llama32_model(str(other)) is False

@@ -22,8 +22,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from pathlib import Path
 
 from tokenspeed_kernel.platform import current_platform
 
@@ -31,7 +33,9 @@ logger = logging.getLogger(__name__)
 
 _warned_generations: set[str] = set()
 
-_LLAMA32_MODEL_RE = re.compile(r"llama[-_. ]?3\.2(?![0-9])", re.IGNORECASE)
+_LLAMA32_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])llama[-_. ]?3\.2(?![0-9])", re.IGNORECASE
+)
 
 
 def _is_llama32_model(model: object) -> bool:
@@ -41,7 +45,26 @@ def _is_llama32_model(model: object) -> bool:
     # Match the checkpoint name (the final path component) so parent directory
     # names such as /data/llama-3.2-tests/gpt-oss do not accidentally match.
     name = model.rstrip("/").rsplit("/", 1)[-1]
-    return _LLAMA32_MODEL_RE.search(name) is not None
+    if _LLAMA32_MODEL_RE.search(name) is not None:
+        return True
+    # Renamed local checkpoints keep their identity in config.json; probe only
+    # real checkpoint directories and fall back to the basename on any error.
+    try:
+        model_dir = Path(model)
+        config_path = model_dir / "config.json"
+        if not model_dir.is_dir() or not config_path.is_file():
+            return False
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    architectures = config.get("architectures")
+    return (
+        config.get("model_type") == "llama"
+        and isinstance(architectures, (list, tuple))
+        and "LlamaForCausalLM" in architectures
+    )
 
 
 def _warn_unvalidated_generation(platform) -> None:
@@ -52,8 +75,8 @@ def _warn_unvalidated_generation(platform) -> None:
         return
     _warned_generations.add(generation)
     logger.warning(
-        "Ascend generation %r is outside the validated A2 test set; applying "
-        "the same conservative NPU server-argument guards.",
+        "Ascend generation %r is outside the validated A2 test set; "
+        "A2-only server-argument validation is skipped.",
         generation,
     )
 
@@ -61,32 +84,30 @@ def _warn_unvalidated_generation(platform) -> None:
 def validate_ascend_server_args(args) -> None:
     """Validate the NPU serving contract for the validated A2 path."""
     platform = current_platform()
-    if platform.is_npu:
+    if not platform.is_npu:
+        return
+    if not platform.is_ascend_a2:
         _warn_unvalidated_generation(platform)
-        visible_npus = platform.device_count
-        if getattr(args, "gpu_id_step", 1) < 1:
-            raise ValueError(
-                "--gpu-id-step must be a positive integer, "
-                f"got gpu_id_step={args.gpu_id_step}"
-            )
-        if visible_npus > 0:
-            mapping = getattr(args, "mapping", None)
-            local_ranks = getattr(mapping, "nprocs_per_node", None) or 1
-            last_ordinal = args.base_gpu_id + max(0, local_ranks - 1) * args.gpu_id_step
-            if args.base_gpu_id < 0 or last_ordinal >= visible_npus:
-                raise ValueError(
-                    "--base-gpu-id/--gpu-id-step must keep every local NPU "
-                    "rank within the visible logical NPU ordinals: "
-                    f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
-                    f"base_gpu_id={args.base_gpu_id}, "
-                    f"gpu_id_step={args.gpu_id_step}, local_ranks={local_ranks}, "
-                    f"last_ordinal={last_ordinal}"
-                )
-    elif args.base_gpu_id < 0:
+        return
+    visible_npus = platform.device_count
+    if getattr(args, "gpu_id_step", 1) < 1:
         raise ValueError(
-            "--base-gpu-id must be a visible logical NPU ordinal: "
-            f"got base_gpu_id={args.base_gpu_id}"
+            "--gpu-id-step must be a positive integer, "
+            f"got gpu_id_step={args.gpu_id_step}"
         )
+    if visible_npus > 0:
+        mapping = getattr(args, "mapping", None)
+        local_ranks = getattr(mapping, "nprocs_per_node", None) or 1
+        last_ordinal = args.base_gpu_id + max(0, local_ranks - 1) * args.gpu_id_step
+        if args.base_gpu_id < 0 or last_ordinal >= visible_npus:
+            raise ValueError(
+                "--base-gpu-id/--gpu-id-step must keep every local NPU "
+                "rank within the visible logical NPU ordinals: "
+                f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
+                f"base_gpu_id={args.base_gpu_id}, "
+                f"gpu_id_step={args.gpu_id_step}, local_ranks={local_ranks}, "
+                f"last_ordinal={last_ordinal}"
+            )
 
     # The validated Llama-3.2 Ascend path serves BF16 original weights and a
     # BF16 KV cache. Other NPU models keep their existing behaviour (for
