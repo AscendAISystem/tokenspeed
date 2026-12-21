@@ -30,6 +30,7 @@ TOKENSPEED_PYTHON_BIN="${TOKENSPEED_PYTHON_BIN:-python3}"
 TOKENSPEED_PIP_TIMEOUT="${TOKENSPEED_PIP_TIMEOUT:-600}"
 TOKENSPEED_PIP_INDEX_URL="${TOKENSPEED_PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}"
 TOKENSPEED_ASCEND_PYPI="${TOKENSPEED_ASCEND_PYPI:-https://mirrors.huaweicloud.com/ascend/repos/pypi}"
+TOKENSPEED_PYTORCH_CPU_INDEX_URL="${TOKENSPEED_PYTORCH_CPU_INDEX_URL:-https://download.pytorch.org/whl/cpu}"
 TOKENSPEED_WHEELHOUSE="${TOKENSPEED_WHEELHOUSE:-}"
 export TOKENSPEED_CANN_ROOT
 export TOKENSPEED_KERNEL_BACKEND="${TOKENSPEED_KERNEL_BACKEND:-npu}"
@@ -58,19 +59,24 @@ VENV_PYTHON="${VENV_DIR}/bin/python"
 # ATen headers require C++20. Generate a wrapper for Triton only; do not export
 # CC globally because C sources in engine/scheduler builds need the default
 # compiler.
+REAL_CXX="$(command -v "${CXX:-g++}" || true)"
+if [[ -z "${REAL_CXX}" ]]; then
+    echo "C++ compiler not found (tried CXX=${CXX:-unset} and g++ in PATH)" >&2
+    exit 1
+fi
 CC_WRAPPER="${VENV_DIR}/bin/g++-cxx20"
-cat > "${CC_WRAPPER}" <<'WRAPPER'
+cat > "${CC_WRAPPER}" <<WRAPPER
 #!/usr/bin/env bash
 set -e
 args=()
-for arg in "$@"; do
-    if [[ "${arg}" == "-std=c++17" ]]; then
+for arg in "\$@"; do
+    if [[ "\${arg}" == "-std=c++17" ]]; then
         args+=("-std=c++20")
     else
-        args+=("${arg}")
+        args+=("\${arg}")
     fi
 done
-exec /usr/bin/g++ "${args[@]}"
+exec "${REAL_CXX}" "\${args[@]}"
 WRAPPER
 chmod +x "${CC_WRAPPER}"
 
@@ -78,6 +84,7 @@ PIP_ARGS=(
     --timeout "${TOKENSPEED_PIP_TIMEOUT}"
     --index-url "${TOKENSPEED_PIP_INDEX_URL}"
     --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
+    --extra-index-url "${TOKENSPEED_PYTORCH_CPU_INDEX_URL}"
     --no-compile
 )
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
@@ -202,7 +209,8 @@ else
 fi
 
 # Rebuild the local native extensions from source.
-unset CC CXX CFLAGS CXXFLAGS
+unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS RUSTFLAGS
+unset CMAKE_C_COMPILER CMAKE_CXX_COMPILER CMAKE_PREFIX_PATH
 rm -rf "${REPO_ROOT}/tokenspeed-engine/target"
 rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_native"*.so
 rm -f "${REPO_ROOT}/tokenspeed-engine/python/tokenspeed_engine/_host"*.so
@@ -251,5 +259,5 @@ fi
 CC="${CC_WRAPPER}" "${VENV_PYTHON}" "${REPO_ROOT}/test/ci_system/verify_triton_ascend.py"
 
 echo "Venv path: ${VENV_DIR}"
-echo "C++20 compiler wrapper (export CC for Triton JIT/verify): ${CC_WRAPPER}"
+echo "C++20 compiler wrapper (use inline CC=... only for Triton JIT/verify; do not export globally): ${CC_WRAPPER}"
 echo "Ascend environment ready"

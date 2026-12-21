@@ -48,8 +48,8 @@ msgspec==0.23.0
 multidict==7.3.0
 networkx==3.7
 ninja==1.13.2
-numpy==1.26.4
 nvidia-cuda-runtime==13.5.76
+numpy==1.26.4
 objprint==0.3.0
 openai==3.74.1
 openai-harmony==0.0.8

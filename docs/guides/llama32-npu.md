@@ -18,7 +18,10 @@ and the parameter reference in
   installer to create a fresh virtual environment. The pinned lock installs
   PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0.
 - Transformers 5.12.0.
-- Triton 3.5.0 and Triton-Ascend 3.2.1.
+- Triton 3.5.0 and Triton-Ascend 3.2.1. `pip` metadata reports
+  `triton==3.5.0`; because `triton-ascend==3.2.1` is installed last and
+  overlays its runtime files, `triton.__version__` at runtime reports `3.2.0`
+  (the Triton-Ascend verification output also reports `'triton': '3.2.0'`).
 - A TokenSpeed checkout that also contains the `tokenspeed-kernel` and
   `tokenspeed-kernel-npu` source trees next to `python/`.
 - Build prerequisites for `tokenspeed-engine` when it is compiled from source:
@@ -27,8 +30,9 @@ and the parameter reference in
   See [`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building)
   for the full list.
 - The Llama-3.2-1B-Instruct checkpoint on local disk.
-- For `--enable-memory-saver`: `torch-npu-memory-saver==0.1.6` plus the five
-  memory-saver environment variables listed under
+- The pinned lock already installs `torch-npu-memory-saver==0.1.6`. For
+  `--enable-memory-saver`, export the five memory-saver environment variables
+  listed under
   [Configure the environment](#configure-the-environment). Deployment
   prerequisites (PTA backports, protocol 3, policies) are in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
@@ -68,9 +72,11 @@ dependency; CANN's own `@ file://` packages are left to `set_env.sh`. Each pip
 step uses `TOKENSPEED_PIP_TIMEOUT` (default `600` seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
 `https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
-passed as `--index-url`, and `TOKENSPEED_ASCEND_PYPI` passed as
-`--extra-index-url`; when `TOKENSPEED_WHEELHOUSE` is non-empty, pip also
-receives `--find-links "$TOKENSPEED_WHEELHOUSE"`.
+passed as `--index-url`, `TOKENSPEED_ASCEND_PYPI`,
+`TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
+`https://download.pytorch.org/whl/cpu`) passed as `--extra-index-url`; when
+`TOKENSPEED_WHEELHOUSE` is non-empty, pip also receives
+`--find-links "$TOKENSPEED_WHEELHOUSE"` for offline installs.
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
@@ -118,28 +124,26 @@ from source.
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
-# Only for Triton JIT compilation / verify_triton_ascend.py; do not export CC
-# during installation or tokenspeed-engine/scheduler builds.
-export CC="${TOKENSPEED_VENV_DIR}/bin/g++-cxx20"
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ```
 
 - `ASCEND_RT_VISIBLE_DEVICES` selects which physical NPU TokenSpeed sees.
   For two-card runs, expose two cards (for example `0,1`).
-- Export `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton
-  JIT compilation or `test/ci_system/verify_triton_ascend.py`; the installer
-  creates this wrapper for PyTorch 2.14's C++20 headers. Do not export `CC`
-  during installation or while building `tokenspeed-engine` /
-  `tokenspeed-scheduler`, because their C sources must use the default
-  compiler (the g++ wrapper breaks C compilation).
+- Do not export `CC` in this shell. The installer creates
+  `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` for PyTorch 2.14's C++20 headers; use
+  it only inline for Triton JIT compilation or
+  `test/ci_system/verify_triton_ascend.py` (for example
+  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20" python ...`). Exporting it globally
+  makes C sources in `tokenspeed-engine` / `tokenspeed-scheduler` fail to
+  compile.
 - Reuse the installer venv's Python for serving and environment checks (for
   example `source "$TOKENSPEED_VENV_DIR/bin/activate"`, or replace `python`
   with `"$TOKENSPEED_VENV_DIR/bin/python"`).
 - Set `TOKENSPEED_CANN_ROOT` when CANN is installed outside the default
   `/usr/local/Ascend/cann-9.2.0` path.
 
-When using `--enable-memory-saver`, also install
-`torch-npu-memory-saver==0.1.6` and export the five memory-saver variables:
+When using `--enable-memory-saver`, the installer lock already includes
+`torch-npu-memory-saver==0.1.6`; export the five memory-saver variables:
 
 ```bash
 export TORCH_DEVICE_BACKEND_AUTOLOAD=1
@@ -302,7 +306,8 @@ python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
   --chunked-prefill-size 4096 \
   --load-format auto \
   --host 0.0.0.0 \
-  --port 31889
+  --port 31889 \
+  --dist-init-addr 127.0.0.1:29500
 ```
 
 DP2 (attention data parallelism with attention TP 1):
@@ -333,7 +338,8 @@ python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
 ```
 
 Port slots: choose a free HTTP `--port` for each running instance (the
-validated runs used `31889`, and `31891` for a neighboring slot), and for DP2
+examples use `31889`; the clean-environment validation runs used `32101`,
+`32103`, `32307`, and `32458` across separate cases), and for DP2
 choose a free `--dist-init-addr` base port. The `--dist-init-addr` port is the
 base of a small control-plane port cluster (the rendezvous port plus nearby
 derived ports); on a single node a busy cluster is scanned forward in steps of
@@ -370,14 +376,17 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   prefill, mixed batch/overlap, retraction, memory saver (V18; deployment
   prerequisites in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md)), grammar,
-  observability, long context (`--max-model-len 8192`).
+  observability, long context (`--max-model-len 8192 --max-total-tokens 32768
+  --chunked-prefill-size 1024`).
 - Two NPUs: TP2 (`--tensor-parallel-size 2 --dense-tp-size 2
   --lm-head-tp-size 2`) and DP2 attention data parallelism
   (`--data-parallel-size 2 --attn-tp-size 1` with explicit
   `--dist-init-addr`). Larger parallel sizes are unverified.
 - Sampling: greedy and `ascend_full` probability sampling. `ascend_full` was
-  exercised only through the portable Torch fallback; the native `flash_ops`
-  path is not tested. The default command above uses greedy.
+  exercised only through the portable Torch fallback (parameter filtering for
+  temperature/top-k/top-p/min-p, seed reproducibility, and seed-dependent
+  outputs); the native `flash_ops` path is not tested. The default command above
+  uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
   functional availability): Shared L2 config contract (V8), full-vocabulary
   binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
@@ -393,20 +402,22 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 ## Supported scope and known limitations
 
 - The validated Llama-3.2 path runs unquantized BF16 original weights (leave
-  `--quantization` unset) with a BF16 KV cache (`--kv-cache-dtype auto` or
-  `bfloat16`); Llama-3.2 NPU startup validation rejects quantization formats
-  and other KV-cache precisions. Other NPU models keep their existing
-  quantization behavior (for example, the GPT-OSS recipe still uses
-  `--quantization mxfp4`).
-- `--load-format runai_streamer` is rejected on NPU. The CLI accepts `auto`,
-  `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and `extensible`;
-  NPU validation only rejects `runai_streamer`. This guide only exercises
-  `auto`, so the other non-rejected formats are unvalidated on NPU.
+  `--quantization` unset) with `--dtype bfloat16` or `auto` and a BF16 KV cache
+  (`--kv-cache-dtype auto` or `bfloat16`); Llama-3.2 NPU startup validation
+  rejects other dtypes, quantization formats, and other KV-cache precisions.
+  Other NPU models keep their existing quantization behavior (for example, the
+  GPT-OSS recipe still uses `--quantization mxfp4`).
+- For Llama-3.2, `--load-format runai_streamer` is rejected on NPU. The CLI
+  accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`,
+  and `extensible`; the Llama-3.2 NPU validation rejects only
+  `runai_streamer`. This guide only exercises `auto`, so the other non-rejected
+  formats are unvalidated on NPU.
 - `--gpu-memory-utilization` defaults to `0.95` on NPU and is expressed as a
   fraction of the device HBM. `--kv-cache-quant-method` must stay `none`.
   `--base-gpu-id` and `--gpu-id-step` address logical NPU ordinals exposed by
-  `ASCEND_RT_VISIBLE_DEVICES`; `--base-gpu-id` must be smaller than the visible
-  device count.
+  `ASCEND_RT_VISIBLE_DEVICES`; every local rank ordinal
+  (`base_gpu_id + (local_ranks - 1) * gpu_id_step`) must stay below the visible
+  device count and `--gpu-id-step` must be positive.
 - Peer prefix sharing (`--peer-prefix-*`) and PD/EPD disaggregation
   (`--disaggregation-mode`) depend on an Ascend-compatible
   `tokenspeed-mooncake` transport engine; it is not supported or validated in
@@ -481,9 +492,9 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` with
   `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0`.
 - **Triton compilation fails with `#error C++20 or later compatible compiler is
-  required to use ATen`.** Export
-  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` for the Triton JIT compilation or
-  `test/ci_system/verify_triton_ascend.py` command only; do not export it during
+  required to use ATen`.** Prefix the Triton JIT compilation or
+  `test/ci_system/verify_triton_ascend.py` command with
+  `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` inline; do not export it during
   installation or engine/scheduler builds.
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced
   (`source /usr/local/Ascend/cann-9.2.0/set_env.sh`),

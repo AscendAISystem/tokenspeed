@@ -1133,10 +1133,11 @@ other model sizes are unverified.
 
 The validated environment is Linux aarch64, Ascend 910B3 / A2, CANN 9.2.0,
 Python 3.12.15, PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0,
-Transformers 5.12.0, Triton 3.5.0, and Triton-Ascend 3.2.1. From the repository
-root, install the Ascend dependencies with the clean-venv installer, source
-CANN, expose the source packages and the C++20 compiler wrapper, and raise the
-locked-memory limit:
+Transformers 5.12.0, Triton 3.5.0 (`pip` metadata; Triton-Ascend 3.2.1 is
+installed last and overlays the runtime files, so `triton.__version__` reports
+`3.2.0`), and Triton-Ascend 3.2.1. From the repository root, install the Ascend
+dependencies with the clean-venv installer, source CANN, expose the source
+packages, and raise the locked-memory limit:
 
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
@@ -1144,9 +1145,6 @@ rm -rf /tmp/tokenspeed-ascend-venv
 tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
-# Only for Triton JIT compilation / verify_triton_ascend.py; do not export CC
-# during installation or tokenspeed-engine/scheduler builds.
-export CC=/tmp/tokenspeed-ascend-venv/bin/g++-cxx20
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 ulimit -l unlimited
 
@@ -1197,14 +1195,16 @@ and without `torchvision`), generates the C++20 compiler wrapper
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20`, rebuilds `tokenspeed-engine` and
 `tokenspeed-scheduler` from source, and verifies the imports, native artifacts,
 `tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
-exiting. Use `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton
-JIT compilation or `test/ci_system/verify_triton_ascend.py`; do not export `CC`
-during installation or while building `tokenspeed-engine` /
-`tokenspeed-scheduler`, because their C sources must compile with the default
-compiler (the g++ wrapper breaks C compilation). Pip uses
-`TOKENSPEED_PIP_INDEX_URL` by default
+exiting. Prefix Triton JIT compilation or
+`test/ci_system/verify_triton_ascend.py` with
+`CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` inline; do not export `CC` during
+installation or while building `tokenspeed-engine` / `tokenspeed-scheduler`,
+because their C sources must compile with the default compiler (the g++ wrapper
+breaks C compilation). Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
 (`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment) as
-`--index-url`, plus `TOKENSPEED_ASCEND_PYPI` as `--extra-index-url`;
+`--index-url`, plus `TOKENSPEED_ASCEND_PYPI` and
+`TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
+`https://download.pytorch.org/whl/cpu`) as `--extra-index-url`;
 `TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
 installs. Delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
 Python for serving. Do not substitute the PyPI `tokenspeed-engine` wheel: it
@@ -1214,22 +1214,25 @@ installation details.
 
 Memory Saver (`--enable-memory-saver`, with an explicit
 `--weight-memory-policy`; V18 uses `--weight-memory-policy cpu_backup
---acl-graph-memory-policy discard --enable-rl`) also requires
-`torch-npu-memory-saver==0.1.6` and the environment variables
+--acl-graph-memory-policy discard --enable-rl`) uses the
+`torch-npu-memory-saver==0.1.6` pinned by the installer lock and requires the
+environment variables
 `TORCH_DEVICE_BACKEND_AUTOLOAD=1`,
 `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False`, `TORCH_HCCL_ZERO_COPY=0`,
 `TASK_QUEUE_ENABLE=1`, and `ASCEND_LAUNCH_BLOCKING=0`; see the
 [Ascend ACL Graph Memory Saver guide](../serving/ascend-memory-saver.md) for
 deployment prerequisites and policies.
 
-The validated Llama-3.2 path supports only unquantized BF16 weights and a BF16
-KV cache (`--kv-cache-dtype auto` or `bfloat16`); other quantization formats
-and KV-cache precisions are rejected at Llama-3.2 startup. Other NPU models keep
-their existing quantization support (for example GPT-OSS `--quantization
-mxfp4`). `--load-format runai_streamer` is rejected on NPU; argparse accepts
-`auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and
-`extensible`, and NPU validation only rejects `runai_streamer`. Only `auto` is
-exercised here; other non-rejected formats are unvalidated on NPU. Peer prefix
+The validated Llama-3.2 path supports only unquantized BF16 weights
+(`--dtype bfloat16` or `auto`) and a BF16 KV cache (`--kv-cache-dtype auto` or
+`bfloat16`); other dtypes, quantization formats, and KV-cache precisions are
+rejected at Llama-3.2 startup. Other NPU models keep their existing
+quantization support (for example GPT-OSS `--quantization mxfp4`).
+`--load-format runai_streamer` is rejected for Llama-3.2 on NPU; argparse
+accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and
+`extensible`, and the Llama-3.2 NPU validation rejects only `runai_streamer`.
+Only `auto` is exercised here; other non-rejected formats are unvalidated on
+NPU. Peer prefix
 (`--peer-prefix-*`) and PD/EPD disaggregation (`--disaggregation-mode`) require
 an Ascend-compatible `tokenspeed-mooncake` transport engine and are not
 supported or validated in this environment. Shared L2 (V8), full-vocabulary
@@ -1245,7 +1248,8 @@ Two-card TP2 and DP2 are validated; other parallel sizes are unverified, and
 dense TP independent parallelism (`--dense-tp-size` different from
 `--attn-tp-size`) is unverified because the validated TP2 run uses attention
 TP, dense TP, and LM-head TP all at 2 (V3). The default command uses greedy
-sampling; `ascend_full` probability sampling was exercised only through the
+sampling; `ascend_full` probability sampling (parameter filtering, seed
+reproducibility, and seed-dependent outputs) was exercised only through the
 portable Torch fallback (native `flash_ops` is untested). Observability
 validation covers `/metrics`, request statistics, and the profiler module only;
 OTLP traces and `--kv-events-config` are unverified. Overlap scheduling is
