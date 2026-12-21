@@ -207,8 +207,12 @@ merges therefore preserve a zero-history request's current causal result.
 
 ### Sampling dispatcher
 
-The Ascend sampler calls `torch.ops.custom` for filtering, categorical sampling,
-greedy/speculative verification and scratch allocation. Install the matching
-`flash_ops` package; the adapter uses its registered operators directly.
-Scratch tensors remain caller-owned across NPU Graph replay. Caller-supplied
-coins and the existing sampling arithmetic are preserved.
+When `flash_ops` is installed, the Ascend sampler uses its native
+`torch.ops.custom` operators for top-k/top-p filtering, min-p renormalization,
+categorical sampling, greedy/speculative verification, and scratch allocation.
+When the `flash_ops` module itself is absent, the sampler uses graph-safe
+portable Torch fallbacks (slower) for top-k/top-p, min-p, `sample_from_probs`,
+and greedy/speculative verification, with empty workspace placeholders. A
+broken `flash_ops` installation still propagates its import error instead of
+degrading. Scratch tensors remain caller-owned across NPU Graph replay.
+Caller-supplied coins and the existing sampling arithmetic are preserved.

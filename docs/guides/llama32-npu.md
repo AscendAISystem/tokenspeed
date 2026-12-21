@@ -36,9 +36,10 @@ and the parameter reference in
   [Configure the environment](#configure-the-environment). Deployment
   prerequisites (PTA backports, protocol 3, policies) are in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
-- For two-card TP2/DP2: two NPUs exposed through `ASCEND_RT_VISIBLE_DEVICES`
-  and a resolvable local hostname (`getent hosts $(hostname)` succeeds), or
-  an explicit `--dist-init-addr`; see
+- For two-card TP2: two NPUs exposed through `ASCEND_RT_VISIBLE_DEVICES` and
+  either a resolvable local hostname (`getent hosts $(hostname)` succeeds) or
+  an explicit `--dist-init-addr`. For DP2, two visible NPUs and an explicit
+  `--dist-init-addr` are always required; see
   [Two-NPU TP2 and DP2](#two-npu-tp2-and-dp2).
 
 The dense Llama model implementation covers the canonical Llama-2 / Llama-3 /
@@ -68,8 +69,13 @@ reproducible dependency set from
 [`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`](../../tokenspeed-kernel-npu/scripts/ascend-requirements.lock)
 with `--no-deps`. The lock pins `pytest==8.3.2`, avoiding the `pytest>=9`
 requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
-dependency; CANN's own `@ file://` packages are left to `set_env.sh`. Each pip
-step uses `TOKENSPEED_PIP_TIMEOUT` (default `600` seconds),
+dependency; CANN's own `@ file://` packages are left to `set_env.sh`. The lock
+also excludes the CUDA/RDMA-only wheels `tokenspeed-mooncake` and
+`nvidia-cuda-runtime`, plus `py-spy`, none of which the validated Llama-3.2 NPU
+path uses. The installer uses the same pinned build tools in online and
+`TOKENSPEED_WHEELHOUSE` offline modes, and removes a venv it created if the
+installation fails. Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
+seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
 `https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
 passed as `--index-url`, `TOKENSPEED_ASCEND_PYPI`,
@@ -80,7 +86,8 @@ passed as `--index-url`, `TOKENSPEED_ASCEND_PYPI`,
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
-for PyTorch 2.14 ATen headers) and prints its path. Use
+and `-std=gnu++17` to `-std=gnu++20` for PyTorch 2.14 ATen headers) and prints
+its path. Use
 `CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` only when running Triton JIT
 compilation or `test/ci_system/verify_triton_ascend.py` (the installer prefixes
 only that verification command with `CC`). Do not export `CC` during
@@ -93,8 +100,10 @@ commands.
 The script then removes stale `tokenspeed-engine` / `tokenspeed-scheduler` build
 outputs and reinstalls `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
 `tokenspeed-engine`, `tokenspeed-kernel/python`, and `python` from this checkout
-in editable mode with `--no-build-isolation --no-deps`. It fails unless all of
-the following pass: importing `tokenspeed`, `tokenspeed_kernel`,
+in editable mode with `--no-build-isolation --no-deps`. Before exiting, it
+verifies every pinned lock version via `importlib.metadata` (editable local
+packages rebuilt from this checkout are exempt) and fails unless all of the
+following pass: importing `tokenspeed`, `tokenspeed_kernel`,
 `tokenspeed_kernel_npu`, and `tokenspeed_engine`; verifying
 `tokenspeed-scheduler==0.1.58`; finding the three `tokenspeed-engine` native
 artifacts (`_native*.so`, `_host*.so`, `bin/ts-host`); `python -m
@@ -170,10 +179,12 @@ and Ascend pinned host buffers (Host L2/L3, KV staging) fail to allocate with
 Set `ulimit -l unlimited` in the same shell before launching the server. On a
 shared host with tight memory, the allocation can fail transiently; confirm
 `ulimit -l`, retry, or switch to an idle NPU card. For single-card local tests,
-bind the server with `--host 127.0.0.1`. Multi-card launches require the local
-hostname to resolve (`getent hosts $(hostname)` succeeds); if it does not, add
-a minimal hosts entry (for example `127.0.0.1 <hostname>`) or pass an explicit
-`--dist-init-addr` (see [Two-NPU TP2 and DP2](#two-npu-tp2-and-dp2)).
+bind the server with `--host 127.0.0.1`. Two-card TP2 launches need either a
+resolvable local hostname (`getent hosts $(hostname)` succeeds) or an explicit
+`--dist-init-addr`; if hostname resolution fails, add a minimal hosts entry
+(for example `127.0.0.1 <hostname>`) or pass `--dist-init-addr`. DP2 always
+requires an explicit `--dist-init-addr` (see
+[Two-NPU TP2 and DP2](#two-npu-tp2-and-dp2)).
 
 Check the environment:
 
@@ -227,7 +238,8 @@ using `--max-cudagraph-capture-size 4 --cudagraph-capture-sizes 1 2 4`
 performance are not claimed.
 
 For single-card local testing, replace `--host 0.0.0.0` with `--host 127.0.0.1`.
-Multi-card launches need hostname resolution as described in
+Two-card TP2 launches need hostname resolution or an explicit
+`--dist-init-addr`; DP2 always requires an explicit `--dist-init-addr`. See
 [Two-NPU TP2 and DP2](#two-npu-tp2-and-dp2).
 
 ### Memory saver
@@ -275,12 +287,12 @@ deployment prerequisites, policies, and wake order.
 ### Two-NPU TP2 and DP2
 
 Two-NPU serving requires `ASCEND_RT_VISIBLE_DEVICES` to expose two cards (for
-example `export ASCEND_RT_VISIBLE_DEVICES=0,1`) and the local hostname to
-resolve: `getent hosts $(hostname)` must return an address. If it does not,
-add a minimal hosts entry (for example `127.0.0.1 <hostname>`) or pass an
-explicit `--dist-init-addr`. DP2 always requires an explicit
-`--dist-init-addr`; a single-node launch with `--data-parallel-size > 1` fails
-when it is omitted.
+example `export ASCEND_RT_VISIBLE_DEVICES=0,1`). TP2 needs either a resolvable
+local hostname (`getent hosts $(hostname)` must return an address) or an
+explicit `--dist-init-addr`; if hostname resolution fails, add a minimal hosts
+entry (for example `127.0.0.1 <hostname>`) or pass an explicit
+`--dist-init-addr`. DP2 always requires an explicit `--dist-init-addr`; a
+single-node launch with `--data-parallel-size > 1` fails when it is omitted.
 
 TP2 (attention TP, dense TP, and LM-head TP all at 2):
 
@@ -339,14 +351,14 @@ python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
 
 Port slots: choose a free HTTP `--port` for each running instance (the
 examples use `31889`; the clean-environment validation runs used `32101`,
-`32103`, `32307`, and `32458` across separate cases), and for DP2
-choose a free `--dist-init-addr` base port. The `--dist-init-addr` port is the
-base of a small control-plane port cluster (the rendezvous port plus nearby
-derived ports); on a single node a busy cluster is scanned forward in steps of
-10, so give each concurrent instance its own free cluster and HTTP port. On a
-shared host, the validated two-card runs also set
-`HCCL_NPU_SOCKET_PORT_RANGE=53300-53399` to keep HCCL sockets in a dedicated
-range.
+`32102`, `32103`, `32104`, `32307`, `32450`, and `32458` across separate cases,
+while other cases used the `32210`–`32458` range), and for DP2 choose a free
+`--dist-init-addr` base port. The `--dist-init-addr` port is the base of a
+small control-plane port cluster (the rendezvous port plus nearby derived
+ports); on a single node a busy cluster is scanned forward in steps of 10, so
+give each concurrent instance its own free cluster and HTTP port. On a shared
+host, set `HCCL_NPU_SOCKET_PORT_RANGE=53300-53399` (the canonical recommended
+range) to keep HCCL sockets in a dedicated range.
 
 ## Verify the server
 
@@ -372,21 +384,23 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 ## Validated matrix
 
 - Single NPU: eager serving (V1), decode ACL Graph capture/replay (V2),
-  prefix cache, Host L2 KV store, Host L3 memory store, disk tier, chunked
-  prefill, mixed batch/overlap, retraction, memory saver (V18; deployment
-  prerequisites in
-  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md)), grammar,
-  observability, long context (`--max-model-len 8192 --max-total-tokens 32768
-  --chunked-prefill-size 1024`).
+  prefix cache, Host L2 KV store, Host L3 store (`memory` backend only), disk
+  tier, chunked prefill, mixed batch/overlap, retraction, memory saver (V18;
+  deployment prerequisites in
+  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md)), grammar
+  (`json_schema` only), observability, and long context (8K config validation
+  only: `--max-model-len 8192 --max-total-tokens 32768
+  --chunked-prefill-size 1024` with a ~2K-token prompt; the model's native
+  128K/131072 context is unvalidated).
 - Two NPUs: TP2 (`--tensor-parallel-size 2 --dense-tp-size 2
   --lm-head-tp-size 2`) and DP2 attention data parallelism
   (`--data-parallel-size 2 --attn-tp-size 1` with explicit
   `--dist-init-addr`). Larger parallel sizes are unverified.
-- Sampling: greedy and `ascend_full` probability sampling. `ascend_full` was
-  exercised only through the portable Torch fallback (parameter filtering for
-  temperature/top-k/top-p/min-p, seed reproducibility, and seed-dependent
-  outputs); the native `flash_ops` path is not tested. The default command above
-  uses greedy.
+- Sampling (F23): greedy and `ascend_full` probability sampling. `ascend_full`
+  non-greedy sampling was exercised only through the portable Torch fallback
+  (parameter filtering for temperature/top-k/top-p/min-p, seed reproducibility,
+  and seed-dependent outputs); the native `flash_ops` path is untested. The
+  default command above uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
   functional availability): Shared L2 config contract (V8), full-vocabulary
   binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
@@ -422,6 +436,13 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   (`--disaggregation-mode`) depend on an Ascend-compatible
   `tokenspeed-mooncake` transport engine; it is not supported or validated in
   the current environment.
+- Asynchronous L3 storage (F14) is validated only with the in-process `memory`
+  backend. The Mooncake L3 backend is not installed and is unsupported on this
+  path.
+- Chunked prefill (F17) executes and completes requests, but output equivalence
+  against disabled chunked prefill was not separately asserted.
+- ACL Graph capture (F20) is validated for decode only; prefill ACL Graph
+  capture/replay is unvalidated and the guide keeps `--disable-prefill-graph`.
 - The NPU data path for a Shared L2 pool is not implemented or validated. V8
   only checks the `--shared-l2-config` configuration contract and conflict
   rejection; do not assume Shared L2 pool support on this path.
@@ -439,15 +460,20 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Reasoning/tool-call parsing (F29): the default command's
   `--reasoning-parser passthrough` argument is accepted; `--tool-call-parser`
   is not validated on this path.
+- Grammar-constrained decoding (F30) is validated only with `json_schema`;
+  `regex`, `ebnf`, and `structural_tag` are unvalidated.
+- Long context (F37) is validated only at the 8K configuration level
+  (`--max-model-len 8192`, ~2K-token prompt); the model's native 128K/131072
+  context is unvalidated.
 - Memory saver deployment prerequisites (`torch-npu-memory-saver==0.1.6`, the
   five environment variables, PTA backports and policies) are documented in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
 - Pipeline parallelism (`--pipeline-parallel-size > 1`) is not supported or
   validated on NPU for this runbook. The runtime only enables pipeline
   parallelism for the `prefill` role, which requires PD/Mooncake.
-- `flash_ops`-backed native sampling is not tested in this environment;
-  `ascend_full` was exercised only through the portable Torch fallback
-  (graph-safe, slower). The default command uses greedy decoding
+- Probability sampling (F23): `ascend_full` non-greedy sampling is validated
+  only through the portable Torch fallback (graph-safe, slower); the native
+  `flash_ops` path is untested. The default command uses greedy decoding
   (`--sampling-backend greedy`).
 - Dense TP independent parallelism (`--dense-tp-size` different from
   `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,
@@ -459,6 +485,13 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Only Llama-3.2-1B-Instruct on Ascend 910B3 / A2 is validated; other model
   sizes and Ascend generations are unverified. Performance and accuracy are not
   validated.
+- Llama-3.2 startup validation runs only on Ascend A2. On non-A2 generations
+  (A3, A5, or unknown), the A2-only startup validation is skipped with a
+  one-time warning, and those generations remain unvalidated. Model
+  identification checks the checkpoint basename and, for local checkpoint
+  directories, `config.json` (`architectures` containing `LlamaForCausalLM`
+  with `model_type` `llama`); a renamed remote model ID without a readable
+  local checkpoint config is a known limitation.
 
 ## Troubleshooting
 
@@ -473,11 +506,11 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   be under transient pressure. Confirm `ulimit -l` reports unlimited, retry,
   or move the server to an idle NPU card. For single-card local tests bind
   `--host 127.0.0.1`.
-- **Two-card startup cannot resolve the hostname or rendezvous.** Run
-  `getent hosts $(hostname)`. If it does not resolve, add a minimal hosts
-  entry (for example `127.0.0.1 <hostname>`) or pass an explicit
-  `--dist-init-addr 127.0.0.1:<free-port>` (DP2 always requires it). For
-  single-card local tests, use `--host 127.0.0.1`.
+- **Two-card TP2 startup cannot resolve the hostname or rendezvous.** Run
+  `getent hosts $(hostname)`. If it does not resolve for TP2, add a minimal
+  hosts entry (for example `127.0.0.1 <hostname>`) or pass an explicit
+  `--dist-init-addr 127.0.0.1:<free-port>`; DP2 always requires an explicit
+  `--dist-init-addr`. For single-card local tests, use `--host 127.0.0.1`.
 - **Installation times out or needs offline packages.** Raise
   `TOKENSPEED_PIP_TIMEOUT` (default 600 seconds), set
   `TOKENSPEED_WHEELHOUSE=/path/to/wheels` (passed to pip as `--find-links`),
