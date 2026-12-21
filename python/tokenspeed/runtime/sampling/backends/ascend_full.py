@@ -85,16 +85,36 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
         del config
         return torch.Generator(device="cpu")
 
-    def _fill_capture_coins(self, bs: int, n: int, lo: float) -> None:
+    def _refill_coins(
+        self,
+        bs: int,
+        n: int,
+        lo: float,
+        request_pool_indices: list[int] | None,
+    ) -> None:
         # Plain host buffers: pin_memory=True goes through aclrtMallocHost on
         # Ascend, whose locked-memory pool is small; the per-step coin copy is
         # only a handful of floats.
         cpu_coins = torch.empty((bs, n), dtype=torch.float32)
         cpu_final = torch.empty((bs,), dtype=torch.float32)
-        cpu_coins.uniform_(lo, 1.0, generator=self._capture_gen)
-        cpu_final.uniform_(lo, 1.0, generator=self._capture_gen)
+        if request_pool_indices is None:
+            cpu_coins.uniform_(lo, 1.0, generator=self._capture_gen)
+            cpu_final.uniform_(lo, 1.0, generator=self._capture_gen)
+        else:
+            for i, pool_idx in enumerate(request_pool_indices):
+                gen = self._cpu_generator_per_slot[pool_idx]
+                if gen is None:
+                    raise RuntimeError(
+                        f"sampling slot {pool_idx} was not initialized before "
+                        "coin-buffer refill"
+                    )
+                cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
+                cpu_final[i].uniform_(lo, 1.0, generator=gen)
         self._coins_buf[:bs, :n].copy_(cpu_coins)
         self._final_coins_buf[:bs].copy_(cpu_final)
+
+    def _fill_capture_coins(self, bs: int, n: int, lo: float) -> None:
+        self._refill_coins(bs, n, lo, request_pool_indices=None)
 
     def _prepare_step_hook(
         self,
@@ -109,20 +129,7 @@ class AscendFullSamplingBackend(FullSamplingBackendBase):
             return
         n = min(num_tokens_per_req, self.config.max_draft_tokens_per_req)
         lo = coin_eps(self._coins_buf.dtype)
-        # Unpinned host coins, mirroring _fill_capture_coins above.
-        cpu_coins = torch.empty((bs, n), dtype=torch.float32)
-        cpu_final = torch.empty((bs,), dtype=torch.float32)
-        for i, pool_idx in enumerate(request_pool_indices):
-            gen = self._cpu_generator_per_slot[pool_idx]
-            if gen is None:
-                raise RuntimeError(
-                    f"sampling slot {pool_idx} was not initialized before "
-                    "coin-buffer refill"
-                )
-            cpu_coins[i, :n].uniform_(lo, 1.0, generator=gen)
-            cpu_final[i].uniform_(lo, 1.0, generator=gen)
-        self._coins_buf[:bs, :n].copy_(cpu_coins)
-        self._final_coins_buf[:bs].copy_(cpu_final)
+        self._refill_coins(bs, n, lo, request_pool_indices)
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)

@@ -147,6 +147,19 @@ def test_portable_min_p_renorm_zeroes_below_threshold(portable_sampling):
     assert actual[1, 3] > 0
 
 
+def _reference_sample_from_probs(
+    host_probs: torch.Tensor, host_coins: torch.Tensor
+) -> torch.Tensor:
+    """Independent inverse-CDF reference over double-precision rows."""
+    cdf_double = torch.cumsum(host_probs.double(), dim=-1)
+    cdf_total = cdf_double[:, -1:]
+    coins_double = host_coins.double()
+    indices = torch.searchsorted(
+        cdf_double, coins_double[:, None] * cdf_total, right=True
+    ).squeeze(1)
+    return indices.clamp(max=host_probs.shape[-1] - 1).to(torch.int32)
+
+
 def test_portable_sample_from_probs_matches_cpu(portable_sampling):
     host_probs = torch.tensor(
         [
@@ -154,10 +167,15 @@ def test_portable_sample_from_probs_matches_cpu(portable_sampling):
             [0.2, 0.2, 0.2, 0.2, 0.2],
             [0.0, 0.0, 0.0, 0.0, 1.0],
             [0.2, 0.4, 1.2, 0.2, 0.0],
+            [0.25, 0.25, 0.25, 0.25, 0.0],
+            [0.0, 3.0, 1.0, 0.0, 0.0],
         ],
         dtype=torch.float32,
     )
-    host_coins = torch.tensor([0.05, 0.55, 0.99, 0.75], dtype=torch.float32)
+    host_coins = torch.tensor(
+        [0.05, 0.55, 0.99, 0.75, 0.5, 0.8], dtype=torch.float32
+    )
+    assert (host_probs.sum(dim=-1) != 1).any()
     rows, vocab = host_probs.shape
     workspace = portable_sampling.SamplingWorkspace.create(rows, vocab, "npu")
     out = torch.empty(rows, dtype=torch.int32, device="npu")
@@ -168,13 +186,7 @@ def test_portable_sample_from_probs_matches_cpu(portable_sampling):
         probs, coins, workspace, out=out
     )
     assert result.data_ptr() == out.data_ptr()
-    cdf = torch.cumsum(host_probs, dim=-1)
-    expected = (
-        (cdf <= host_coins.unsqueeze(-1) * cdf[:, -1:])
-        .sum(dim=-1)
-        .clamp(max=vocab - 1)
-        .to(torch.int32)
-    )
+    expected = _reference_sample_from_probs(host_probs, host_coins)
     torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
 
     public_result = portable_sampling.sample_from_probs(probs, coins, workspace)
@@ -439,6 +451,344 @@ def test_portable_chain_target_only_width_three(portable_sampling):
     assert accept_index.cpu().tolist() == [[0, 1, 2]]
     assert accept_token_num.cpu().tolist() == [2]
     assert predicts.cpu().tolist() == [1, 2, 2]
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+@pytest.mark.parametrize("pattern", ["all", "none", "partial", "invalid_tail"])
+def test_portable_verify_chain_greedy_matches_runtime_torch_reference(
+    portable_sampling, width, pattern
+):
+    from tokenspeed.runtime.sampling.backends.greedy import (
+        _verify_chain_greedy_torch,
+    )
+
+    bs = 4
+    target_cpu = (
+        torch.arange(bs * width, dtype=torch.int64).view(bs, width) + 100
+    )
+    candidates_cpu = torch.full((bs, width), -7, dtype=torch.int32)
+    if width > 1:
+        candidates_cpu[:, 1:] = target_cpu[:, :-1].to(torch.int32)
+        if pattern == "none":
+            candidates_cpu[:, 1:] = -5
+        elif pattern == "partial":
+            accepted = torch.arange(bs) % width
+            mismatch = accepted < width - 1
+            rows = torch.arange(bs)[mismatch]
+            candidates_cpu[rows, accepted[mismatch] + 1] = -2
+        elif pattern == "invalid_tail":
+            target_cpu[:, -1] = -1
+            candidates_cpu[:, -1] = -1
+
+    expected_predicts = torch.full((bs * width,), 777, dtype=torch.int32)
+    expected_accept_index = torch.full((bs, width), 17, dtype=torch.int32)
+    expected_accept_token_num = torch.full((bs,), 99, dtype=torch.int32)
+    _verify_chain_greedy_torch(
+        expected_predicts,
+        expected_accept_index,
+        expected_accept_token_num,
+        candidates_cpu,
+        target_cpu,
+        bs,
+        width,
+    )
+
+    candidates = candidates_cpu.to("npu")
+    target_predict = target_cpu.to("npu")
+    predicts = torch.full((bs * width,), 777, dtype=torch.int32, device="npu")
+    accept_index = torch.full((bs, width), 17, dtype=torch.int32, device="npu")
+    accept_token_num = torch.full((bs,), 99, dtype=torch.int32, device="npu")
+    portable_sampling.verify_chain_greedy(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_predict,
+    )
+
+    torch.testing.assert_close(predicts.cpu(), expected_predicts, atol=0, rtol=0)
+    torch.testing.assert_close(
+        accept_index.cpu(), expected_accept_index, atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        accept_token_num.cpu(), expected_accept_token_num, atol=0, rtol=0
+    )
+
+
+def test_portable_sampling_workspace_contract(portable_sampling):
+    workspace = portable_sampling.SamplingWorkspace.create(4, 11, "npu")
+    expected = {
+        "partial_sums": torch.float32,
+        "selected_blocks": torch.int32,
+        "residuals": torch.float32,
+        "rejected_ids": torch.int32,
+        "sample_positions": torch.int32,
+    }
+    for field_name, dtype in expected.items():
+        tensor = getattr(workspace, field_name)
+        assert tensor.shape == (0,)
+        assert tensor.dtype == dtype
+        assert tensor.device.type == "npu"
+
+    for max_rows, vocab in ((0, 4), (-1, 4), (1, 0), (1, -2)):
+        with pytest.raises(ValueError, match="must be positive"):
+            portable_sampling.SamplingWorkspace.create(max_rows, vocab, "npu")
+
+
+def test_native_and_portable_sampling_ops_agree_when_available(monkeypatch):
+    import tokenspeed_kernel_npu.ops.sampling as sampling
+
+    if not sampling._FLASH_OPS_AVAILABLE:
+        pytest.skip("flash_ops native sampling operators are unavailable")
+    try:
+        custom = torch.ops.custom
+        missing = [
+            name for name in sampling._NATIVE_OP_NAMES if not hasattr(custom, name)
+        ]
+    except Exception:
+        missing = list(sampling._NATIVE_OP_NAMES)
+    if missing:
+        pytest.skip(
+            f"torch.ops.custom native sampling operators unavailable: {missing}"
+        )
+
+    def set_native(enabled: bool) -> None:
+        monkeypatch.setattr(sampling, "_FLASH_OPS_AVAILABLE", enabled)
+
+    logits = torch.tensor(_LOGITS, dtype=torch.float32, device="npu")
+    top_ks = torch.tensor([3, 4, 2], dtype=torch.int32, device="npu")
+    top_ps = torch.tensor([0.7, 0.8, 1.0], dtype=torch.float32, device="npu")
+    set_native(True)
+    native_topk = sampling.fused_topk_topp_renorm(logits, top_ks, top_ps).cpu()
+    set_native(False)
+    fallback_topk = sampling.fused_topk_topp_renorm(logits, top_ks, top_ps).cpu()
+    torch.testing.assert_close(native_topk, fallback_topk, atol=1e-5, rtol=1e-5)
+
+    host_probs = torch.tensor(
+        [[0.5, 0.3, 0.15, 0.05], [0.1, 0.2, 0.3, 0.4]],
+        dtype=torch.float32,
+    )
+    min_p = torch.tensor([0.45, 0.55], dtype=torch.float32, device="npu")
+    min_p_probs = host_probs.to("npu")
+    set_native(True)
+    native_min_p = sampling.min_p_renorm_prob(min_p_probs, min_p).cpu()
+    set_native(False)
+    fallback_min_p = sampling.min_p_renorm_prob(min_p_probs, min_p).cpu()
+    torch.testing.assert_close(native_min_p, fallback_min_p, atol=1e-5, rtol=1e-5)
+
+    sample_probs_host = torch.tensor(
+        [
+            [0.1, 0.2, 0.3, 0.2, 0.2],
+            [0.2, 0.2, 0.2, 0.2, 0.2],
+            [0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.2, 0.4, 1.2, 0.2, 0.0],
+            [0.25, 0.25, 0.25, 0.25, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    sample_coins_host = torch.tensor(
+        [0.05, 0.55, 0.99, 0.75, 0.5], dtype=torch.float32
+    )
+    sample_probs = sample_probs_host.to("npu")
+    sample_coins = sample_coins_host.to("npu")
+    sample_rows, sample_vocab = sample_probs_host.shape
+    set_native(True)
+    native_workspace = sampling.SamplingWorkspace.create(
+        sample_rows, sample_vocab, "npu"
+    )
+    native_samples = sampling.sample_from_probs(
+        sample_probs, sample_coins, native_workspace
+    ).cpu()
+    set_native(False)
+    fallback_workspace = sampling.SamplingWorkspace.create(
+        sample_rows, sample_vocab, "npu"
+    )
+    fallback_samples = sampling.sample_from_probs(
+        sample_probs, sample_coins, fallback_workspace
+    ).cpu()
+    torch.testing.assert_close(native_samples, fallback_samples, atol=0, rtol=0)
+
+    greedy_candidates = torch.tensor(
+        [[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]],
+        dtype=torch.int32,
+        device="npu",
+    )
+    greedy_target = torch.tensor(
+        [[11, 12, 99, 14], [29, 21, 22, 23], [31, 32, 33, 34]],
+        dtype=torch.int64,
+        device="npu",
+    )
+    greedy_bs, greedy_width = greedy_candidates.shape
+
+    def run_greedy():
+        predicts = torch.full(
+            (greedy_bs * greedy_width,), -7, dtype=torch.int32, device="npu"
+        )
+        accept_index = torch.full(
+            (greedy_bs, greedy_width), -7, dtype=torch.int32, device="npu"
+        )
+        accept_token_num = torch.full(
+            (greedy_bs,), -7, dtype=torch.int32, device="npu"
+        )
+        sampling.verify_chain_greedy(
+            predicts,
+            accept_index,
+            accept_token_num,
+            greedy_candidates,
+            greedy_target,
+        )
+        return predicts.cpu(), accept_index.cpu(), accept_token_num.cpu()
+
+    set_native(True)
+    native_greedy = run_greedy()
+    set_native(False)
+    fallback_greedy = run_greedy()
+    for native_tensor, fallback_tensor in zip(native_greedy, fallback_greedy):
+        torch.testing.assert_close(native_tensor, fallback_tensor, atol=0, rtol=0)
+
+    target_bs, target_width, target_vocab = 2, 2, 5
+    target_candidates = torch.tensor(
+        [[4, 1], [2, 3]], dtype=torch.int32, device="npu"
+    )
+    target_probs = torch.zeros(target_bs, target_width, target_vocab, device="npu")
+    target_probs[0, 0] = torch.tensor([0.2, 0.8, 0.0, 0.0, 0.0], device="npu")
+    target_probs[0, 1] = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], device="npu")
+    target_probs[1, 0] = torch.tensor([0.1, 0.1, 0.2, 0.4, 0.2], device="npu")
+    target_probs[1, 1] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0], device="npu")
+    uniform_samples = torch.tensor([[0.5], [0.5]], device="npu")
+    final_coins = torch.tensor([0.5, 0.5], device="npu")
+
+    def run_target_only(workspace):
+        predicts = torch.full(
+            (target_bs * target_width,), -1, dtype=torch.int32, device="npu"
+        )
+        accept_index = torch.full(
+            (target_bs, target_width), -1, dtype=torch.int32, device="npu"
+        )
+        accept_token_num = torch.full(
+            (target_bs,), -1, dtype=torch.int32, device="npu"
+        )
+        sampling.chain_speculative_sampling_target_only(
+            predicts,
+            accept_index,
+            accept_token_num,
+            target_candidates,
+            uniform_samples,
+            final_coins,
+            target_probs,
+            workspace,
+        )
+        return predicts.cpu(), accept_index.cpu(), accept_token_num.cpu()
+
+    set_native(True)
+    native_target_workspace = sampling.SamplingWorkspace.create(
+        target_bs, target_vocab, "npu"
+    )
+    native_target = run_target_only(native_target_workspace)
+    set_native(False)
+    fallback_target_workspace = sampling.SamplingWorkspace.create(
+        target_bs, target_vocab, "npu"
+    )
+    fallback_target = run_target_only(fallback_target_workspace)
+    for native_tensor, fallback_tensor in zip(native_target, fallback_target):
+        torch.testing.assert_close(native_tensor, fallback_tensor, atol=0, rtol=0)
+
+
+def test_ascend_full_coin_refill_semantics():
+    from tokenspeed.runtime.sampling.backends.ascend_full import (
+        AscendFullSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.utils import coin_eps
+
+    backend = AscendFullSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            enable_speculative_sampling=False,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=3,
+            max_draft_tokens_per_req=3,
+            max_req_pool_size=3,
+            vocab_size=8,
+            device="npu",
+            enable_tp_sync=False,
+        )
+    )
+    lo = coin_eps(torch.float32)
+    capture_seed = 1234
+    slot_seeds = {1: 11, 3: 33}
+
+    # Capture path fills the leading rows/columns from the capture generator.
+    backend._coins_buf.zero_()
+    backend._final_coins_buf.zero_()
+    backend._capture_gen.manual_seed(capture_seed)
+    backend.prepare_capture(bs=2, num_tokens_per_req=2)
+    capture_coins = backend._coins_buf[:2, :2].cpu().clone()
+    capture_final = backend._final_coins_buf[:2].cpu().clone()
+
+    capture_ref_gen = torch.Generator(device="cpu")
+    capture_ref_gen.manual_seed(capture_seed)
+    expected_capture_coins = torch.empty((2, 2), dtype=torch.float32)
+    expected_capture_final = torch.empty((2,), dtype=torch.float32)
+    expected_capture_coins.uniform_(lo, 1.0, generator=capture_ref_gen)
+    expected_capture_final.uniform_(lo, 1.0, generator=capture_ref_gen)
+    torch.testing.assert_close(capture_coins, expected_capture_coins, atol=0, rtol=0)
+    torch.testing.assert_close(capture_final, expected_capture_final, atol=0, rtol=0)
+    assert ((capture_coins >= lo) & (capture_coins <= 1.0)).all()
+    assert ((capture_final >= lo) & (capture_final <= 1.0)).all()
+    assert torch.count_nonzero(backend._coins_buf[:2, 2].cpu()) == 0
+    assert torch.count_nonzero(backend._coins_buf[2:].cpu()) == 0
+    assert torch.count_nonzero(backend._final_coins_buf[2:].cpu()) == 0
+
+    # Replaying the same generator state reproduces the same buffers.
+    backend._coins_buf.zero_()
+    backend._final_coins_buf.zero_()
+    backend._capture_gen.manual_seed(capture_seed)
+    backend._prepare_step_hook(2, 2, None)
+    torch.testing.assert_close(
+        backend._coins_buf[:2, :2].cpu(), capture_coins, atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        backend._final_coins_buf[:2].cpu(), capture_final, atol=0, rtol=0
+    )
+
+    # Per-slot path draws each row from that slot's own deterministic generator.
+    slot_order = [1, 3]
+    for slot in slot_order:
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(slot_seeds[slot])
+        backend._cpu_generator_per_slot[slot] = generator
+    backend._coins_buf.zero_()
+    backend._final_coins_buf.zero_()
+    backend._prepare_step_hook(2, 2, slot_order)
+    slot_coins = backend._coins_buf[:2, :2].cpu().clone()
+    slot_final = backend._final_coins_buf[:2].cpu().clone()
+
+    expected_slot_coins = torch.empty((2, 2), dtype=torch.float32)
+    expected_slot_final = torch.empty((2,), dtype=torch.float32)
+    for row, slot in enumerate(slot_order):
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(slot_seeds[slot])
+        expected_slot_coins[row].uniform_(lo, 1.0, generator=generator)
+        expected_slot_final[row].uniform_(lo, 1.0, generator=generator)
+    torch.testing.assert_close(slot_coins, expected_slot_coins, atol=0, rtol=0)
+    torch.testing.assert_close(slot_final, expected_slot_final, atol=0, rtol=0)
+    assert slot_coins.shape == capture_coins.shape
+    assert ((slot_coins >= lo) & (slot_coins <= 1.0)).all()
+    assert ((slot_final >= lo) & (slot_final <= 1.0)).all()
+    assert torch.count_nonzero(backend._coins_buf[:2, 2].cpu()) == 0
+    assert torch.count_nonzero(backend._coins_buf[2:].cpu()) == 0
+    assert torch.count_nonzero(backend._final_coins_buf[2:].cpu()) == 0
+
+    # A slot without an initialized generator must fail before touching buffers.
+    backend._cpu_generator_per_slot[2] = None
+    backend._coins_buf.zero_()
+    backend._final_coins_buf.zero_()
+    with pytest.raises(RuntimeError, match="sampling slot 2"):
+        backend._prepare_step_hook(1, 1, [2])
+    assert torch.count_nonzero(backend._coins_buf.cpu()) == 0
+    assert torch.count_nonzero(backend._final_coins_buf.cpu()) == 0
 
 
 def _run_import_probe(script: str, *, pythonpath_prepend=None):
