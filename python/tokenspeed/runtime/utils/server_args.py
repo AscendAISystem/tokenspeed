@@ -3003,11 +3003,7 @@ class ServerArgs:
         elif not self.disable_kvstore:
             self.enable_kvstore = True
 
-        if (
-            self.kvstore_storage_backend is not None
-            and not self.enable_kvstore
-            and not (self.device == "npu" and self.shared_l2_config is not None)
-        ):
+        if self.kvstore_storage_backend is not None and not self.enable_kvstore:
             raise ValueError(
                 "L3 storage (--kvstore-storage-backend) requires Host L2; "
                 "unset --disable-kvstore"

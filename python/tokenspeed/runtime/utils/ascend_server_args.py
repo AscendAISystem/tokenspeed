@@ -38,7 +38,10 @@ def _is_llama32_model(model: object) -> bool:
     """Identify Llama-3.2 checkpoints from a model name or local path."""
     if not isinstance(model, str):
         return False
-    return _LLAMA32_MODEL_RE.search(model) is not None
+    # Match the checkpoint name (the final path component) so parent directory
+    # names such as /data/llama-3.2-tests/gpt-oss do not accidentally match.
+    name = model.rstrip("/").rsplit("/", 1)[-1]
+    return _LLAMA32_MODEL_RE.search(name) is not None
 
 
 def _warn_unvalidated_generation(platform) -> None:
@@ -61,14 +64,24 @@ def validate_ascend_server_args(args) -> None:
     if platform.is_npu:
         _warn_unvalidated_generation(platform)
         visible_npus = platform.device_count
-        if visible_npus > 0 and (
-            args.base_gpu_id < 0 or args.base_gpu_id >= visible_npus
-        ):
+        if getattr(args, "gpu_id_step", 1) < 1:
             raise ValueError(
-                "--base-gpu-id must be a visible logical NPU ordinal: "
-                f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
-                f"got base_gpu_id={args.base_gpu_id}"
+                "--gpu-id-step must be a positive integer, "
+                f"got gpu_id_step={args.gpu_id_step}"
             )
+        if visible_npus > 0:
+            mapping = getattr(args, "mapping", None)
+            local_ranks = getattr(mapping, "nprocs_per_node", None) or 1
+            last_ordinal = args.base_gpu_id + max(0, local_ranks - 1) * args.gpu_id_step
+            if args.base_gpu_id < 0 or last_ordinal >= visible_npus:
+                raise ValueError(
+                    "--base-gpu-id/--gpu-id-step must keep every local NPU "
+                    "rank within the visible logical NPU ordinals: "
+                    f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
+                    f"base_gpu_id={args.base_gpu_id}, "
+                    f"gpu_id_step={args.gpu_id_step}, local_ranks={local_ranks}, "
+                    f"last_ordinal={last_ordinal}"
+                )
     elif args.base_gpu_id < 0:
         raise ValueError(
             "--base-gpu-id must be a visible logical NPU ordinal: "
@@ -79,6 +92,11 @@ def validate_ascend_server_args(args) -> None:
     # BF16 KV cache. Other NPU models keep their existing behaviour (for
     # example GPT-OSS serves --quantization mxfp4).
     if _is_llama32_model(getattr(args, "model", None)):
+        if getattr(args, "dtype", "auto") not in ("auto", "bfloat16", "bf16"):
+            raise ValueError(
+                "NPU runs Llama-3.2 with BF16 weights: --dtype must be bfloat16 "
+                f"or auto, got {args.dtype!r}"
+            )
         if args.quantization not in (None, "unquant"):
             raise ValueError(
                 "NPU runs BF16 original weights (--quantization disabled): "

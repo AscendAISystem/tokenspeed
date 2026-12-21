@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -117,6 +119,38 @@ def test_llama32_accepts_bf16_configuration(model):
 
 
 @requires_npu
+@pytest.mark.parametrize("model", [_LLAMA32_NAME, _LLAMA32_PATH])
+def test_llama32_rejects_non_bf16_dtype(model):
+    with pytest.raises(ValueError, match="--dtype"):
+        _npu_args(model, dtype="float16")
+
+
+@requires_npu
+def test_npu_rejects_invalid_gpu_id_step():
+    args = _npu_args(_LLAMA32_NAME, dtype="bfloat16")
+    args.gpu_id_step = 0
+    with pytest.raises(ValueError, match="gpu-id-step"):
+        validate_ascend_server_args(args)
+
+
+@requires_npu
+def test_npu_rejects_base_gpu_id_rank_overflow():
+    args = SimpleNamespace(
+        model=_LLAMA32_NAME,
+        base_gpu_id=1,
+        gpu_id_step=1,
+        mapping=SimpleNamespace(nprocs_per_node=2),
+        dtype="bfloat16",
+        quantization=None,
+        kv_cache_dtype="auto",
+        kv_cache_quant_method="none",
+        load_format="auto",
+    )
+    with pytest.raises(ValueError, match="last_ordinal"):
+        validate_ascend_server_args(args)
+
+
+@requires_npu
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -142,6 +176,8 @@ def test_gpt_oss_bypasses_llama32_only_limits(overrides):
         ("LLAMA-3.2-1B-INSTRUCT", True),
         ("Llama-3.1-8B-Instruct", False),
         ("openai/gpt-oss-20b", False),
+        ("/data/llama-3.2-tests/gpt-oss-20b", False),
+        ("meta-llama/Llama-3.2-1B-Instruct", True),
     ],
 )
 def test_is_llama32_model(model, expected):
