@@ -41,6 +41,18 @@ if [[ -e "${TOKENSPEED_VENV_DIR}" ]]; then
     exit 1
 fi
 
+VENV_CREATED=0
+cleanup_venv() {
+    local status=$?
+    trap - EXIT
+    if [[ "${status}" -ne 0 && "${VENV_CREATED}" -eq 1 ]]; then
+        echo "Install failed; removing incomplete venv: ${TOKENSPEED_VENV_DIR}" >&2
+        rm -rf "${TOKENSPEED_VENV_DIR}"
+    fi
+    exit "${status}"
+}
+trap cleanup_venv EXIT
+
 if [[ ! -r "${TOKENSPEED_CANN_ROOT}/set_env.sh" ]]; then
     echo "CANN environment script not found: ${TOKENSPEED_CANN_ROOT}/set_env.sh" >&2
     exit 1
@@ -51,14 +63,15 @@ set +u
 source "${TOKENSPEED_CANN_ROOT}/set_env.sh"
 set -u
 
+VENV_CREATED=1
 "${TOKENSPEED_PYTHON_BIN}" -m venv "${TOKENSPEED_VENV_DIR}"
 VENV_DIR="${TOKENSPEED_VENV_DIR}"
 VENV_PYTHON="${VENV_DIR}/bin/python"
 
-# Triton-Ascend compiles its launcher stub with -std=c++17, while PyTorch 2.14
-# ATen headers require C++20. Generate a wrapper for Triton only; do not export
-# CC globally because C sources in engine/scheduler builds need the default
-# compiler.
+# Triton-Ascend compiles its launcher stub with -std=c++17/-std=gnu++17, while
+# PyTorch 2.14 ATen headers require C++20. Generate a wrapper for Triton only; do
+# not export CC globally because C sources in engine/scheduler builds need the
+# default compiler.
 REAL_CXX="$(command -v "${CXX:-g++}" || true)"
 if [[ -z "${REAL_CXX}" ]]; then
     echo "C++ compiler not found (tried CXX=${CXX:-unset} and g++ in PATH)" >&2
@@ -70,11 +83,11 @@ cat > "${CC_WRAPPER}" <<WRAPPER
 set -e
 args=()
 for arg in "\$@"; do
-    if [[ "\${arg}" == "-std=c++17" ]]; then
-        args+=("-std=c++20")
-    else
-        args+=("\${arg}")
-    fi
+    case "\${arg}" in
+        -std=c++17) args+=("-std=c++20") ;;
+        -std=gnu++17) args+=("-std=gnu++20") ;;
+        *) args+=("\${arg}") ;;
+    esac
 done
 exec "${REAL_CXX}" "\${args[@]}"
 WRAPPER
@@ -91,32 +104,29 @@ if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
     PIP_ARGS+=(--find-links "${TOKENSPEED_WHEELHOUSE}")
 fi
 
+BUILD_TOOLS=(
+    "setuptools==84.2.1"
+    "wheel==0.48.0"
+    "packaging==26.4"
+    "cmake==4.4.4"
+    "ninja==1.13.2"
+    "nanobind==3.1.0"
+    "scikit-build-core==1.2.0"
+    "pathspec==1.1.1"
+    "pybind11==3.1.0"
+    "tokenspeed-spdlog==1.17.0"
+)
+
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
     "${VENV_PYTHON}" -m pip install \
         --no-index \
         --no-deps \
         --find-links "${TOKENSPEED_WHEELHOUSE}" \
-        "setuptools==84.2.1" \
-        "wheel==0.48.0" \
-        "packaging==26.4" \
-        "cmake==4.4.4" \
-        "ninja==1.13.2" \
-        "nanobind==3.1.0" \
-        "scikit-build-core==1.2.0" \
-        "pathspec==1.1.1" \
-        "pybind11==3.1.0"
+        "${BUILD_TOOLS[@]}"
 else
     "${VENV_PYTHON}" -m pip install \
         "${PIP_ARGS[@]}" \
-        "setuptools==84.2.1" \
-        "wheel==0.48.0" \
-        "packaging==26.4" \
-        "cmake==4.4.4" \
-        "ninja==1.13.2" \
-        "nanobind==3.1.0" \
-        "scikit-build-core==1.2.0" \
-        "pybind11==3.1.0" \
-        "tokenspeed-spdlog==1.17.0"
+        "${BUILD_TOOLS[@]}"
 fi
 
 LOCK_FILE="${SCRIPT_DIR}/ascend-requirements.lock"
@@ -160,7 +170,8 @@ for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
     line = raw.strip()
     if not line or line.startswith("#"):
         continue
-    name, sep, version = line.partition("==")
+    requirement = re.split(r"\s+--hash=", line, maxsplit=1)[0].strip()
+    name, sep, version = requirement.partition("==")
     key = (norm(name), norm(version)) if sep else None
     if key == triton_ascend_key:
         continue
@@ -233,6 +244,63 @@ for pkg_dir in \
         --no-deps \
         -e "${pkg_dir}"
 done
+
+# Fail the install when any pinned lock entry is missing or resolves to a
+# different version. Editable local packages rebuilt from this checkout keep
+# working-tree metadata and are exempt from the pin check.
+"${VENV_PYTHON}" - "${LOCK_FILE}" <<'PY'
+import importlib.metadata as metadata
+import json
+import re
+import sys
+from pathlib import Path
+
+lock_path = sys.argv[1]
+failures = []
+verified = 0
+
+
+def is_editable(dist) -> bool:
+    direct_url = dist.read_text("direct_url.json")
+    if not direct_url:
+        return False
+    try:
+        info = json.loads(direct_url)
+    except ValueError:
+        return False
+    return bool(info.get("dir_info", {}).get("editable"))
+
+
+for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    requirement = re.split(r"\s+--hash=", line, maxsplit=1)[0].strip()
+    name, sep, expected = requirement.partition("==")
+    if not sep:
+        failures.append(f"unparsable lock entry: {raw!r}")
+        continue
+    name = name.strip()
+    expected = expected.strip()
+    try:
+        dist = metadata.distribution(name)
+    except metadata.PackageNotFoundError:
+        failures.append(f"missing {name}=={expected}")
+        continue
+    if is_editable(dist):
+        continue
+    if dist.version != expected:
+        failures.append(f"{name}: expected {expected}, installed {dist.version}")
+    verified += 1
+
+if failures:
+    print("Lock verification failed:", file=sys.stderr)
+    for failure in failures:
+        print(f"  - {failure}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Verified {verified} pinned dependencies from {lock_path}")
+PY
 
 export PYTHONPATH="${REPO_ROOT}/python:${REPO_ROOT}/tokenspeed-kernel/python:${REPO_ROOT}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
 export TOKENSPEED_CANN_ROOT
