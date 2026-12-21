@@ -95,6 +95,7 @@ def test_npu_server_args_rejects_kv_cache_quant_method():
         _npu_args(disable_pdl=True, kv_cache_quant_method="fp8")
 
 
+@requires_npu
 def test_cuda_server_args_bypasses_npu_guards():
     args = ServerArgs(
         model=_MODEL,
@@ -134,6 +135,42 @@ def test_npu_apply_rope_accepts_int32_positions():
     q_i64, k_i64 = apply_rope(
         positions.to(torch.int64), q.clone(), k.clone(), 64, cache
     )
+    torch.testing.assert_close(q_i32, q_i64, atol=0, rtol=0)
+    torch.testing.assert_close(k_i32, k_i64, atol=0, rtol=0)
+
+
+@requires_npu
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_npu_rotary_embedding_apply_rope_accepts_int32_positions(ndim):
+    from tokenspeed_kernel_npu.ops.rotary_embedding import apply_rope
+
+    torch.manual_seed(0)
+    shape = (2, 64) if ndim == 2 else (2, 2, 64)
+    q = torch.randn(*shape, dtype=torch.bfloat16, device="npu")
+    k = torch.randn(*shape, dtype=torch.bfloat16, device="npu")
+    cache = torch.randn(8, 32, dtype=torch.bfloat16, device="npu")
+    positions = torch.tensor([1, 6], dtype=torch.int32, device="npu")
+
+    q_i32, k_i32 = q.clone(), k.clone()
+    apply_rope(
+        positions=positions,
+        q=q_i32,
+        k=k_i32,
+        head_size=64,
+        cos_sin_cache=cache,
+    )
+    q_i64, k_i64 = q.clone(), k.clone()
+    apply_rope(
+        positions=positions.to(torch.int64),
+        q=q_i64,
+        k=k_i64,
+        head_size=64,
+        cos_sin_cache=cache,
+    )
+    assert q_i32.shape == shape
+    assert k_i32.shape == shape
+    assert torch.isfinite(q_i32).all()
+    assert torch.isfinite(k_i32).all()
     torch.testing.assert_close(q_i32, q_i64, atol=0, rtol=0)
     torch.testing.assert_close(k_i32, k_i64, atol=0, rtol=0)
 

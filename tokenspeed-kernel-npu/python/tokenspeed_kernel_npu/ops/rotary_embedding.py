@@ -29,6 +29,11 @@ def apply_rope(
     """
     if not positions.numel():
         return
+    # torch_npu.npu_mrope requires int64 positions while the torch and
+    # triton backends accept any integer positions (they cast to long), so
+    # normalize here instead of failing on an int32 caller.
+    if positions.dtype != torch.int64:
+        positions = positions.to(torch.int64)
     key_only = not q.numel()
     q_shape, k_shape = q.shape, k.shape
     # npu_mrope requires 2D inputs; flatten per-head slices of a 3D prologue

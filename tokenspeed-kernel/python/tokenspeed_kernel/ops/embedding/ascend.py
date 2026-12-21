@@ -64,11 +64,6 @@ if current_platform().is_npu:
         del enable_pdl
         if fused_set_kv_buffer_arg is not None:
             raise ValueError("Ascend RoPE does not support fused KV writes")
-        # torch_npu.npu_mrope requires int64 positions while the torch and
-        # triton backends accept any integer positions (they cast to long), so
-        # normalize here instead of failing on an int32 caller.
-        if positions.dtype != torch.int64:
-            positions = positions.to(torch.int64)
         _apply_rope(
             positions=positions,
             q=q,
