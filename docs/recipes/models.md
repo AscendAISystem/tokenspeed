@@ -1268,6 +1268,12 @@ TP, dense TP, and LM-head TP all at 2 (V3). The default command uses greedy
 sampling. Probability sampling (F23) validates `ascend_full` non-greedy sampling
 (parameter filtering, seed reproducibility, and seed-dependent outputs) only
 through the portable Torch fallback; the native `flash_ops` path is untested.
+The fallback is enabled only when `flash_ops` is missing: its top-k truncates
+by sorted position and its top-p keeps cumulative-before `< top_p`, unlike the
+repository reference/native semantics (all tied top-k values kept; top-p
+cumulative threshold `>=`), so tied logits or exact cumulative boundaries are a
+known difference and cannot be claimed equivalent. Sampling validation covers
+only regular distributions without ties or exact boundaries.
 Observability
 validation covers `/metrics`, request statistics, and the profiler module only;
 OTLP traces and `--kv-events-config` are unverified. Overlap scheduling is

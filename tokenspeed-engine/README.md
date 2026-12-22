@@ -112,10 +112,12 @@ protocol without one.
 
 The native crates target Linux and need a C++ compiler, CMake, OpenSSL
 development headers, and Python development headers. Set `PYO3_PYTHON` to
-an interpreter with `nanobind>=2.13.0` and `tokenspeed-spdlog==1.15.1`
-installed. The scheduler source is bundled in its crate; the grammar build
-downloads the pinned, SHA256-checked tokenspeed-xgrammar source release and needs
-network access (or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR` for a local copy).
+an interpreter with `nanobind>=2.13.0` and `tokenspeed-spdlog==1.17.0`
+installed. This pin matches the validated Ascend build-tool set (the installer
+also pins `setuptools==84.2.1`); keep them synchronized when upgrading. The scheduler source is bundled in its
+crate; the grammar build downloads the pinned, SHA256-checked
+tokenspeed-xgrammar source release and needs network access (or
+`FETCHCONTENT_SOURCE_DIR_XGRAMMAR` for a local copy).
 Keep that source pin aligned with the Python dependency, which still imports as
 `xgrammar`, and regenerate the tokenizer fixtures with
 `python tokenspeed-engine/crates/ts-grammar/tests/fixtures/generate.py` when upgrading.

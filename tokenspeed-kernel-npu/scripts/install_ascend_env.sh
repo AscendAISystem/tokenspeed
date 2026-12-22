@@ -36,6 +36,13 @@ export TOKENSPEED_CANN_ROOT
 export TOKENSPEED_KERNEL_BACKEND="${TOKENSPEED_KERNEL_BACKEND:-npu}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
+LOCKED_MEMORY_LIMIT="$(ulimit -l)"
+if [[ "${LOCKED_MEMORY_LIMIT}" != "unlimited" ]]; then
+    echo "Locked-memory limit is too low: ulimit -l reports '${LOCKED_MEMORY_LIMIT}'." >&2
+    echo "Run 'ulimit -l unlimited' in this shell before installing, or raise the container RLIMIT_MEMLOCK limit." >&2
+    exit 1
+fi
+
 if [[ -e "${TOKENSPEED_VENV_DIR}" ]]; then
     echo "Refusing to reuse existing venv: ${TOKENSPEED_VENV_DIR}" >&2
     echo "Remove it first, or set TOKENSPEED_VENV_DIR to a fresh path." >&2
@@ -332,7 +339,19 @@ if [[ ! -e "${ENGINE_PKG}/bin/ts-host" ]]; then
     exit 1
 fi
 
-"${VENV_PYTHON}" -m tokenspeed.cli env
+ENV_OUTPUT="$("${VENV_PYTHON}" -m tokenspeed.cli env)"
+printf '%s\n' "${ENV_OUTPUT}"
+MEMLOCK_SOFT=""
+while IFS= read -r env_line; do
+    if [[ "${env_line}" == "ulimit -l (soft): "* ]]; then
+        MEMLOCK_SOFT="${env_line#ulimit -l (soft): }"
+    fi
+done <<< "${ENV_OUTPUT}"
+if [[ "${MEMLOCK_SOFT}" != "-1" && "${MEMLOCK_SOFT}" != "unlimited" ]]; then
+    echo "tokenspeed.cli env reported ulimit -l (soft)='${MEMLOCK_SOFT}'; expected -1 (RLIM_INFINITY) or unlimited." >&2
+    echo "Run 'ulimit -l unlimited' in this shell, or raise the container RLIMIT_MEMLOCK limit, and rerun." >&2
+    exit 1
+fi
 CC="${CC_WRAPPER}" "${VENV_PYTHON}" "${REPO_ROOT}/test/ci_system/verify_triton_ascend.py"
 
 echo "Venv path: ${VENV_DIR}"

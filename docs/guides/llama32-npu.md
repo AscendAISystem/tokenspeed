@@ -17,6 +17,11 @@ and the parameter reference in
 - Python 3.12.15 available as `python3` (`TOKENSPEED_PYTHON_BIN`) for the
   installer to create a fresh virtual environment. The pinned lock installs
   PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0.
+- Before running the installer, run `ulimit -l unlimited` in the same shell.
+  Containers default to a 64 KiB locked-memory limit; the installer ends by
+  running `test/ci_system/verify_triton_ascend.py`, which allocates Ascend
+  pinned host memory and fails with `aclrtMallocHostWithCfg 207001 / EL0018`
+  when the limit is insufficient. Keep the same limit in the serving shell.
 - Transformers 5.12.0.
 - Triton 3.5.0 and Triton-Ascend 3.2.1. `pip` metadata reports
   `triton==3.5.0`; because `triton-ascend==3.2.1` is installed last and
@@ -52,11 +57,16 @@ sizes are unverified.
 The recommended installer is
 [`tokenspeed-kernel-npu/scripts/install_ascend_env.sh`](../../tokenspeed-kernel-npu/scripts/install_ascend_env.sh).
 It needs a fresh `TOKENSPEED_VENV_DIR` (default `/tmp/tokenspeed-ascend-venv`)
-and refuses to reuse an existing one, so delete any previous path first. From
-the repository root:
+and refuses to reuse an existing one, so delete any previous path first. Run
+`ulimit -l unlimited` in the same shell before invoking the installer: the
+script checks the limit up front, and its final `verify_triton_ascend.py` step
+allocates Ascend pinned host memory, which fails with
+`aclrtMallocHostWithCfg 207001 / EL0018` when the limit is the container default
+of 64 KiB. From the repository root:
 
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+ulimit -l unlimited
 rm -rf /tmp/tokenspeed-ascend-venv
 # Optional for offline installs:
 # export TOKENSPEED_WHEELHOUSE=/path/to/wheels
@@ -76,7 +86,11 @@ also excludes the CUDA/RDMA-only wheels `tokenspeed-mooncake` and
 `nvidia-cuda-runtime`, plus `py-spy`, none of which the validated Llama-3.2 NPU
 path uses. The installer uses the same pinned build tools in online and
 `TOKENSPEED_WHEELHOUSE` offline modes, and removes a venv it created if the
-installation fails. Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
+installation fails. The in-repo build declarations share the same validated
+build-tool pins as the Ascend installer (`setuptools==84.2.1`, matching
+`tokenspeed-spdlog==1.17.0` in the lock); keep them synchronized when those pins
+change.
+Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
 seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
 `https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
@@ -172,7 +186,8 @@ or `0`. The Memory Saver deployment prerequisites and policies (matching PTA
 backports, protocol 3, wake order) are documented in
 [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
 
-Before starting the server, raise the locked-memory limit:
+Before starting the server, raise the locked-memory limit again in the serving
+shell (the setting is per shell):
 
 ```bash
 ulimit -l unlimited
@@ -198,7 +213,7 @@ Check the environment:
 ```
 
 The output should list the visible NPU and the dependency versions, and include
-the `ulimit -l (soft)` line.
+the `ulimit -l (soft)` line (the installer asserts it reports `-1`/unlimited).
 
 ## Start the server
 
@@ -405,7 +420,12 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   non-greedy sampling was exercised only through the portable Torch fallback
   (parameter filtering for temperature/top-k/top-p/min-p, seed reproducibility,
   and seed-dependent outputs); the native `flash_ops` path is untested. The
-  default command above uses greedy.
+  portable fallback is enabled only when `flash_ops` is missing; its top-k
+  sorted-position truncation and top-p cumulative-before `< top_p` cutoff differ
+  from the reference/native semantics (all top-k ties kept, top-p cumulative
+  threshold `>=`) for tied logits or exact cumulative boundaries (see the known
+  limitations below). Sampling validation covers only regular distributions
+  without ties or exact boundaries. The default command above uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
   functional availability): Shared L2 config contract (V8), full-vocabulary
   binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
@@ -442,9 +462,12 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - `--gpu-memory-utilization` defaults to `0.95` on NPU and is expressed as a
   fraction of the device HBM. `--kv-cache-quant-method` must stay `none`.
   `--base-gpu-id` and `--gpu-id-step` address logical NPU ordinals exposed by
-  `ASCEND_RT_VISIBLE_DEVICES`; every local rank ordinal
-  (`base_gpu_id + (local_ranks - 1) * gpu_id_step`) must stay below the visible
-  device count and `--gpu-id-step` must be positive.
+  `ASCEND_RT_VISIBLE_DEVICES`. Pure parameter-value checks (`--base-gpu-id` is
+  non-negative and `--gpu-id-step` is positive) run during `ServerArgs`
+  construction; the range check that every local rank ordinal
+  (`base_gpu_id + (local_ranks - 1) * gpu_id_step`) stays below the visible
+  device count runs before server launch (launch time), when
+  `ASCEND_RT_VISIBLE_DEVICES` visibility is known.
 - Peer prefix sharing (`--peer-prefix-*`) and PD/EPD disaggregation
   (`--disaggregation-mode`) depend on an Ascend-compatible
   `tokenspeed-mooncake` transport engine; it is not supported or validated in
@@ -491,7 +514,13 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   parallelism for the `prefill` role, which requires PD/Mooncake.
 - Probability sampling (F23): `ascend_full` non-greedy sampling is validated
   only through the portable Torch fallback (graph-safe, slower); the native
-  `flash_ops` path is untested. The default command uses greedy decoding
+  `flash_ops` path is untested, and the fallback is enabled only when
+  `flash_ops` is missing. Its top-k truncates by sorted position and its top-p
+  keeps cumulative-before `< top_p`, unlike the repository reference/native
+  semantics (all tied top-k values kept; top-p cumulative threshold `>=`), so
+  tied logits or exact cumulative boundaries are a known difference and cannot
+  be claimed equivalent. Sampling validation covers only regular distributions
+  without ties or exact boundaries. The default command uses greedy decoding
   (`--sampling-backend greedy`).
 - Dense TP independent parallelism (`--dense-tp-size` different from
   `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,

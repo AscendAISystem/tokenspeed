@@ -218,5 +218,12 @@ When the `flash_ops` module itself is absent, the sampler uses graph-safe
 portable Torch fallbacks (slower) for top-k/top-p, min-p, `sample_from_probs`,
 and greedy/speculative verification, with empty workspace placeholders. A
 broken `flash_ops` installation still propagates its import error instead of
-degrading. Scratch tensors remain caller-owned across NPU Graph replay.
-Caller-supplied coins and the existing sampling arithmetic are preserved.
+degrading. The fallback is enabled only when `flash_ops` is missing: its top-k
+truncates by sorted position and its top-p keeps cumulative-before `< top_p`,
+whereas the reference/native semantics keep all top-k ties and use the top-p
+cumulative threshold `>=`. Tied logits or exact cumulative boundaries are a
+known difference and are not claimed equivalent; sampling validation covers
+only regular distributions without ties or exact boundaries. Scratch tensors
+remain caller-owned across NPU Graph replay. Apart from those known
+tie/exact-boundary differences, caller-supplied coins and the existing sampling
+arithmetic are preserved.
