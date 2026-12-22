@@ -35,6 +35,7 @@ requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires Ascend NP
 from tokenspeed.runtime.utils import ascend_server_args
 from tokenspeed.runtime.utils.ascend_server_args import (
     _is_llama32_model,
+    validate_ascend_launch_devices,
     validate_ascend_server_args,
 )
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -190,7 +191,53 @@ def test_npu_rejects_base_gpu_id_rank_overflow(monkeypatch):
         load_format="auto",
     )
     with pytest.raises(ValueError, match="last_ordinal"):
+        validate_ascend_launch_devices(args)
+
+
+@requires_npu
+def test_npu_rejects_negative_base_gpu_id():
+    args = _npu_args(_LLAMA32_NAME, dtype="bfloat16")
+    args.base_gpu_id = -1
+    with pytest.raises(ValueError, match="base-gpu-id"):
         validate_ascend_server_args(args)
+
+
+@requires_npu
+def test_npu_server_args_construct_ignores_visible_device_count(monkeypatch):
+    _set_platform(monkeypatch, generation="a2", device_count=1)
+    args = ServerArgs(
+        model=_LLAMA32_NAME,
+        device="npu",
+        attention_backend="mha",
+        disable_prefill_graph=True,
+        disable_pdl=True,
+        world_size=4,
+        attn_tp_size=4,
+        dense_tp_size=4,
+        max_num_seqs=1,
+        dtype="bfloat16",
+        kv_cache_dtype="auto",
+        load_format="auto",
+    )
+    assert args.mapping.world_size == 4
+    assert validate_ascend_server_args(args) is None
+
+
+@requires_npu
+def test_npu_launch_accepts_ordinals_within_visible_devices(monkeypatch):
+    _set_platform(monkeypatch, generation="a2", device_count=2)
+    args = SimpleNamespace(
+        model=_LLAMA32_NAME,
+        base_gpu_id=0,
+        gpu_id_step=1,
+        mapping=SimpleNamespace(nprocs_per_node=2),
+        dtype="bfloat16",
+        quantization=None,
+        kv_cache_dtype="auto",
+        kv_cache_quant_method="none",
+        load_format="auto",
+    )
+    assert validate_ascend_launch_devices(args) is None
 
 
 @requires_npu

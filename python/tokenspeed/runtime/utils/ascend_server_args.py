@@ -92,6 +92,19 @@ def _warn_unvalidated_generation(platform) -> None:
     )
 
 
+def _validate_ascend_gpu_id_config(args) -> None:
+    if getattr(args, "gpu_id_step", 1) < 1:
+        raise ValueError(
+            "--gpu-id-step must be a positive integer, "
+            f"got gpu_id_step={args.gpu_id_step}"
+        )
+    if getattr(args, "base_gpu_id", 0) < 0:
+        raise ValueError(
+            "--base-gpu-id must be a non-negative integer, "
+            f"got base_gpu_id={args.base_gpu_id}"
+        )
+
+
 def validate_ascend_server_args(args) -> None:
     """Validate the NPU serving contract for the validated A2 path."""
     platform = current_platform()
@@ -100,25 +113,7 @@ def validate_ascend_server_args(args) -> None:
     if not platform.is_ascend_a2:
         _warn_unvalidated_generation(platform)
         return
-    visible_npus = platform.device_count
-    if getattr(args, "gpu_id_step", 1) < 1:
-        raise ValueError(
-            "--gpu-id-step must be a positive integer, "
-            f"got gpu_id_step={args.gpu_id_step}"
-        )
-    if visible_npus > 0:
-        mapping = getattr(args, "mapping", None)
-        local_ranks = getattr(mapping, "nprocs_per_node", None) or 1
-        last_ordinal = args.base_gpu_id + max(0, local_ranks - 1) * args.gpu_id_step
-        if args.base_gpu_id < 0 or last_ordinal >= visible_npus:
-            raise ValueError(
-                "--base-gpu-id/--gpu-id-step must keep every local NPU "
-                "rank within the visible logical NPU ordinals: "
-                f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
-                f"base_gpu_id={args.base_gpu_id}, "
-                f"gpu_id_step={args.gpu_id_step}, local_ranks={local_ranks}, "
-                f"last_ordinal={last_ordinal}"
-            )
+    _validate_ascend_gpu_id_config(args)
 
     # The validated Llama-3.2 Ascend path serves BF16 original weights and a
     # BF16 KV cache. Other NPU models keep their existing behaviour (for
@@ -148,4 +143,29 @@ def validate_ascend_server_args(args) -> None:
             raise ValueError(
                 "NPU does not enable --load-format runai_streamer: use auto, "
                 "safetensors, pt, or dummy"
+            )
+
+
+def validate_ascend_launch_devices(args) -> None:
+    """Validate that local NPU rank ordinals fit the launch-visible devices."""
+    platform = current_platform()
+    if not platform.is_npu or not platform.is_ascend_a2:
+        return
+    _validate_ascend_gpu_id_config(args)
+    # Device visibility depends on the launched process's environment
+    # (ASCEND_RT_VISIBLE_DEVICES), so this range check runs right before
+    # launch instead of during ServerArgs construction.
+    visible_npus = platform.device_count
+    if visible_npus > 0:
+        mapping = getattr(args, "mapping", None)
+        local_ranks = getattr(mapping, "nprocs_per_node", None) or 1
+        last_ordinal = args.base_gpu_id + max(0, local_ranks - 1) * args.gpu_id_step
+        if last_ordinal >= visible_npus:
+            raise ValueError(
+                "--base-gpu-id/--gpu-id-step must keep every local NPU "
+                "rank within the visible logical NPU ordinals: "
+                f"ASCEND_RT_VISIBLE_DEVICES exposes {visible_npus} device(s), "
+                f"base_gpu_id={args.base_gpu_id}, "
+                f"gpu_id_step={args.gpu_id_step}, local_ranks={local_ranks}, "
+                f"last_ordinal={last_ordinal}"
             )
