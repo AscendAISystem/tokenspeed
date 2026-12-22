@@ -26,7 +26,24 @@ import pytest
 import torch
 
 _NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
+
+
+def _is_a2_npu() -> bool:
+    if not _NPU_AVAILABLE:
+        return False
+    try:
+        from tokenspeed_kernel.platform import current_platform
+
+        return bool(current_platform().is_ascend_a2)
+    except Exception:
+        return False
+
+
+_A2_AVAILABLE = _is_a2_npu()
 requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires Ascend NPU")
+requires_a2_npu = pytest.mark.skipif(
+    not _A2_AVAILABLE, reason="requires Ascend A2 NPU"
+)
 
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -57,7 +74,7 @@ def test_npu_server_args_accepts_disable_pdl():
     assert args.disable_pdl is True
 
 
-@requires_npu
+@requires_a2_npu
 def test_npu_server_args_rejects_quantization_fp8():
     with pytest.raises(ValueError) as exc_info:
         _npu_args(disable_pdl=True, quantization="fp8")
@@ -65,19 +82,19 @@ def test_npu_server_args_rejects_quantization_fp8():
     assert "BF16" in message or "quantization" in message
 
 
-@requires_npu
+@requires_a2_npu
 def test_npu_server_args_rejects_fp8_kv_cache_dtype():
     with pytest.raises(ValueError, match="kv-cache-dtype"):
         _npu_args(disable_pdl=True, kv_cache_dtype="fp8_e4m3")
 
 
-@requires_npu
+@requires_a2_npu
 def test_npu_server_args_rejects_runai_streamer():
     with pytest.raises(ValueError, match="runai_streamer"):
         _npu_args(disable_pdl=True, load_format="runai_streamer")
 
 
-@requires_npu
+@requires_a2_npu
 def test_npu_server_args_rejects_negative_base_gpu_id():
     from tokenspeed.runtime.utils.ascend_server_args import (
         validate_ascend_server_args,
@@ -89,7 +106,7 @@ def test_npu_server_args_rejects_negative_base_gpu_id():
         validate_ascend_server_args(args)
 
 
-@requires_npu
+@requires_a2_npu
 def test_npu_server_args_rejects_kv_cache_quant_method():
     with pytest.raises(ValueError, match="kv-cache-quant-method"):
         _npu_args(disable_pdl=True, kv_cache_quant_method="fp8")

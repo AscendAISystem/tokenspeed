@@ -94,15 +94,23 @@ exec "${REAL_CXX}" "\${args[@]}"
 WRAPPER
 chmod +x "${CC_WRAPPER}"
 
-PIP_ARGS=(
-    --timeout "${TOKENSPEED_PIP_TIMEOUT}"
-    --index-url "${TOKENSPEED_PIP_INDEX_URL}"
-    --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
-    --extra-index-url "${TOKENSPEED_PYTORCH_CPU_INDEX_URL}"
-    --no-compile
-)
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
-    PIP_ARGS+=(--find-links "${TOKENSPEED_WHEELHOUSE}")
+    export PIP_NO_INDEX=1
+    export PIP_FIND_LINKS="${TOKENSPEED_WHEELHOUSE}"
+    PIP_ARGS=(
+        --timeout "${TOKENSPEED_PIP_TIMEOUT}"
+        --no-index
+        --find-links "${TOKENSPEED_WHEELHOUSE}"
+        --no-compile
+    )
+else
+    PIP_ARGS=(
+        --timeout "${TOKENSPEED_PIP_TIMEOUT}"
+        --index-url "${TOKENSPEED_PIP_INDEX_URL}"
+        --extra-index-url "${TOKENSPEED_ASCEND_PYPI}"
+        --extra-index-url "${TOKENSPEED_PYTORCH_CPU_INDEX_URL}"
+        --no-compile
+    )
 fi
 
 BUILD_TOOLS=(

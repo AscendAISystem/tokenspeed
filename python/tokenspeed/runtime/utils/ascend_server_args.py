@@ -36,6 +36,23 @@ _warned_generations: set[str] = set()
 _LLAMA32_MODEL_RE = re.compile(
     r"(?<![A-Za-z0-9])llama[-_. ]?3\.2(?![0-9])", re.IGNORECASE
 )
+_LLAMA32_CONFIG_SHAPES = frozenset({(2048, 16), (3072, 28)})
+
+
+def _is_llama32_config(config: object) -> bool:
+    if not isinstance(config, dict):
+        return False
+    architectures = config.get("architectures")
+    hidden_size = config.get("hidden_size")
+    num_layers = config.get("num_hidden_layers")
+    return (
+        config.get("model_type") == "llama"
+        and isinstance(architectures, (list, tuple))
+        and "LlamaForCausalLM" in architectures
+        and config.get("vocab_size") == 128256
+        and config.get("tie_word_embeddings") is True
+        and (hidden_size, num_layers) in _LLAMA32_CONFIG_SHAPES
+    )
 
 
 def _is_llama32_model(model: object) -> bool:
@@ -47,8 +64,9 @@ def _is_llama32_model(model: object) -> bool:
     name = model.rstrip("/").rsplit("/", 1)[-1]
     if _LLAMA32_MODEL_RE.search(name) is not None:
         return True
-    # Renamed local checkpoints keep their identity in config.json; probe only
-    # real checkpoint directories and fall back to the basename on any error.
+    # Renamed local checkpoints keep their identity in config.json; require the
+    # Llama-3.2 text-model signature so Llama-2/3/3.1 checkpoints are not
+    # matched as Llama-3.2.
     try:
         model_dir = Path(model)
         config_path = model_dir / "config.json"
@@ -57,14 +75,7 @@ def _is_llama32_model(model: object) -> bool:
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return False
-    if not isinstance(config, dict):
-        return False
-    architectures = config.get("architectures")
-    return (
-        config.get("model_type") == "llama"
-        and isinstance(architectures, (list, tuple))
-        and "LlamaForCausalLM" in architectures
-    )
+    return _is_llama32_config(config)
 
 
 def _warn_unvalidated_generation(platform) -> None:

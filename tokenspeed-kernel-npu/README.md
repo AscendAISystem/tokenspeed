@@ -13,7 +13,11 @@ MHA dispatch exposes a `block_draft` trait so providers can register noncausal
 block implementations. Decode and schedule calls require an explicit
 `block_draft` value: `False` for ordinary decode and `True` for draft blocks.
 
-For development from this repository:
+For development from this repository, the validated Llama-3.2 Ascend installer
+is `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` (fresh venv, pinned
+`scripts/ascend-requirements.lock`, CANN 9.2.0 / PyTorch 2.14 stack; see the
+[Llama-3.2 NPU guide](../docs/guides/llama32-npu.md)). The legacy setup script
+below targets the CANN 9.0 / PyTorch 2.9 stack:
 
 ```bash
 test/ci_system/install_triton_ascend.sh

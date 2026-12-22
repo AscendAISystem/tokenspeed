@@ -1240,13 +1240,16 @@ accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and
 Only `auto` is exercised here; other non-rejected formats are unvalidated on
 NPU. Asynchronous L3 storage (F14) is validated only with the in-process
 `memory` backend; the Mooncake backend is not installed or supported. Chunked
-prefill (F17) executes, but output equivalence against disabled chunked prefill
-was not separately asserted. ACL Graph validation (F20) covers decode only;
-prefill ACL Graph is unvalidated. Grammar decoding (F30) validates only
-`json_schema`; `regex`, `ebnf`, and `structural_tag` are unvalidated. Long
-context (F37) is validated only at the 8K configuration level
-(`--max-model-len 8192`, ~2K-token prompt); the model's native 128K/131072
-context is unvalidated. Peer prefix
+prefill (F17) executes, but in the extended 2079-token check
+`--chunked-prefill-size 1024` vs `4096` diverged at output token 11 (pre-divergence
+max abs logprob diff 0.103); repeated chunked requests were deterministic while
+repeated unchunked requests kept the same tokens with logprob max diff 0.069.
+ACL Graph validation (F20) covers decode only; prefill ACL Graph is unvalidated.
+Grammar decoding (F30) validates only `json_schema`; `regex`, `ebnf`, and
+`structural_tag` are unvalidated. Long context (F37) is validated only at the
+8K configuration level (`--max-model-len 8192`, ~2K-token prompt); the model's
+native 128K/131072 context is unvalidated (a 499-token prompt passed the HF
+reference check with max logprob diff 0.0103). Peer prefix
 (`--peer-prefix-*`) and PD/EPD disaggregation (`--disaggregation-mode`) require
 an Ascend-compatible `tokenspeed-mooncake` transport engine and are not
 supported or validated in this environment. Shared L2 (V8), full-vocabulary
@@ -1273,9 +1276,17 @@ validated. Only Llama-3.2-1B-Instruct on 910B3 / A2 is validated; Llama-3.2
 startup validation runs only on Ascend A2, and on non-A2 (A3/A5/unknown)
 generations it is skipped with a one-time warning while those generations
 remain unvalidated. Model identification uses the checkpoint basename plus a
-readable local `config.json` (`LlamaForCausalLM` architecture and `model_type`
-`llama`); renamed remote model IDs without a readable local checkpoint config
-are a known limitation. Performance and accuracy are not validated.
+readable local `config.json` with `model_type: llama`, `LlamaForCausalLM`,
+`vocab_size: 128256`, tied word embeddings, and a Llama-3.2 text-model shape
+(`hidden_size`/`num_hidden_layers` 2048/16 or 3072/28); other Llama-2/3/3.1
+checkpoints are not treated as Llama-3.2. Renamed remote model IDs without a
+readable local checkpoint config are a known limitation. Accuracy is partially
+validated: the basic 2-prompt greedy smoke passed (top-1 32/32 and 8/8; max
+logprob diff 0.038 and 0.028), while extended validation passed 25/35 HF BF16
+evaluations (10 over-threshold; greedy 16/23, sampling 9/12; graph 3/3 and DP2
+3/3 matched eager; TP2 3/4 with multiturn max 0.0895 vs HF / 0.1023 vs eager).
+There is no GPU baseline, and performance is only observed descriptively (not a
+benchmark).
 
 See the [Llama-3.2 on Ascend NPU guide](../guides/llama32-npu.md) for the full
 runbook, curl smoke test, and troubleshooting.
@@ -1949,9 +1960,11 @@ Known limitations on 910B3:
 - The 910B3 SoC has no native MXFP4 compute. `--quantization mxfp4` loads the
   checkpoint and dequantizes the dense weights to BF16; results are numerically
   equivalent, but throughput is lower than native MXFP4 hardware.
-- Only greedy sampling is validated. `--sampling-backend greedy` always
-  performs argmax, so send `temperature=0`. The `ascend_full` sampling path
-  needs the external `flash_ops` package, which is not installed by default.
+- Only greedy sampling is validated for GPT-OSS. `--sampling-backend greedy`
+  always performs argmax, so send `temperature=0`. `ascend_full` non-greedy
+  sampling uses graph-safe portable Torch fallbacks when the external
+  `flash_ops` package is absent (slower); the native `flash_ops` path is not
+  validated for this recipe.
 - Decode ACL Graph capture works. Before each replay the runtime updates the
   FIA KV lengths per captured record, so paged decode stays correct across
   batches.

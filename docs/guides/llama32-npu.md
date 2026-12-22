@@ -64,10 +64,12 @@ tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 ```
 
 The script sources CANN's `set_env.sh`, creates a clean venv with
-`TOKENSPEED_PYTHON_BIN` (default `python3`), and installs the pinned,
-reproducible dependency set from
+`TOKENSPEED_PYTHON_BIN` (default `python3`), and installs the version-pinned
+dependency set from
 [`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`](../../tokenspeed-kernel-npu/scripts/ascend-requirements.lock)
-with `--no-deps`. The lock pins `pytest==8.3.2`, avoiding the `pytest>=9`
+with `--no-deps`. The lock pins exact versions with `==` but does not carry
+`--hash` checksums, so it is version-pinned rather than hash-verified. The lock
+pins `pytest==8.3.2`, avoiding the `pytest>=9`
 requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
 dependency; CANN's own `@ file://` packages are left to `set_env.sh`. The lock
 also excludes the CUDA/RDMA-only wheels `tokenspeed-mooncake` and
@@ -80,9 +82,12 @@ seconds),
 `https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
 passed as `--index-url`, `TOKENSPEED_ASCEND_PYPI`,
 `TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
-`https://download.pytorch.org/whl/cpu`) passed as `--extra-index-url`; when
-`TOKENSPEED_WHEELHOUSE` is non-empty, pip also receives
-`--find-links "$TOKENSPEED_WHEELHOUSE"` for offline installs.
+`https://download.pytorch.org/whl/cpu`) passed as `--extra-index-url`. When
+`TOKENSPEED_WHEELHOUSE` is non-empty, the installer exports `PIP_NO_INDEX=1`
+and `PIP_FIND_LINKS="$TOKENSPEED_WHEELHOUSE"` and passes
+`--no-index --find-links "$TOKENSPEED_WHEELHOUSE"`, so every pip invocation
+(including nested build-requirement installs) resolves offline from that
+directory; provide a complete wheel set there.
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
@@ -410,8 +415,16 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Not supported/validated: pipeline parallelism, Shared L2 data path (gate
   check only), peer prefix, PD/EPD disaggregation, weight/KV-cache
   quantization, prefill ACL Graph, online weight update execution (see below),
-  and performance/accuracy claims (Phase 6 precision/performance validation is
-  not run).
+  and performance/accuracy guarantees beyond the partial validation described
+  below.
+- Accuracy (2026-12-22): the basic 2-prompt greedy smoke passed (top-1 32/32
+  and 8/8; max abs logprob diff 0.038 and 0.028; mean 0.0046 and 0.0036).
+  Extended validation captured 41 requests against 35 HuggingFace BF16
+  evaluations: 25 passed / 10 exceeded thresholds (greedy 16/23, sampling
+  9/12; graph decode 3/3 and DP2 3/3 matched eager; TP2 3/4 with outputs
+  matching eager but multiturn logprob max 0.0895 vs HF and 0.1023 vs eager,
+  above the 0.05 threshold). There is no NVIDIA GPU baseline; accuracy is
+  therefore partially validated and does not claim a full pass.
 
 ## Supported scope and known limitations
 
@@ -439,8 +452,11 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Asynchronous L3 storage (F14) is validated only with the in-process `memory`
   backend. The Mooncake L3 backend is not installed and is unsupported on this
   path.
-- Chunked prefill (F17) executes and completes requests, but output equivalence
-  against disabled chunked prefill was not separately asserted.
+- Chunked prefill (F17) executes and completes requests, but output
+  equivalence is not met in the extended 2079-token check: chunked-prefill-size
+  1024 vs 4096 diverges at output token 11 (pre-divergence max abs logprob
+  diff 0.103). Repeated chunked requests are deterministic; repeated unchunked
+  requests keep the same output tokens but logprobs differ by max 0.069.
 - ACL Graph capture (F20) is validated for decode only; prefill ACL Graph
   capture/replay is unvalidated and the guide keeps `--disable-prefill-graph`.
 - The NPU data path for a Shared L2 pool is not implemented or validated. V8
@@ -464,7 +480,9 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `regex`, `ebnf`, and `structural_tag` are unvalidated.
 - Long context (F37) is validated only at the 8K configuration level
   (`--max-model-len 8192`, ~2K-token prompt); the model's native 128K/131072
-  context is unvalidated.
+  context is unvalidated. A 499-token prompt passed the HF reference check
+  (max logprob diff 0.0103); the 2079-token chunked/unchunked divergence and
+  repeat-request logprob non-determinism are listed above.
 - Memory saver deployment prerequisites (`torch-npu-memory-saver==0.1.6`, the
   five environment variables, PTA backports and policies) are documented in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
@@ -483,15 +501,20 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Overlap scheduling is covered on the default path; the disabled path
   (`--disable-overlap-schedule`) is not separately validated.
 - Only Llama-3.2-1B-Instruct on Ascend 910B3 / A2 is validated; other model
-  sizes and Ascend generations are unverified. Performance and accuracy are not
-  validated.
+  sizes and Ascend generations are unverified. Performance is only observed
+  descriptively (no benchmark), and accuracy is partially validated (basic
+  2-prompt smoke passed; extended 25/35 passed with 10 over-threshold items and
+  no GPU baseline).
 - Llama-3.2 startup validation runs only on Ascend A2. On non-A2 generations
   (A3, A5, or unknown), the A2-only startup validation is skipped with a
   one-time warning, and those generations remain unvalidated. Model
   identification checks the checkpoint basename and, for local checkpoint
-  directories, `config.json` (`architectures` containing `LlamaForCausalLM`
-  with `model_type` `llama`); a renamed remote model ID without a readable
-  local checkpoint config is a known limitation.
+  directories, `config.json` with `model_type: llama`, architecture
+  `LlamaForCausalLM`, `vocab_size: 128256`, tied word embeddings, and a
+  Llama-3.2 text-model shape (`hidden_size`/`num_hidden_layers` 2048/16 or
+  3072/28); other Llama-2/3/3.1 checkpoints are not treated as Llama-3.2. A
+  renamed remote model ID without a readable local checkpoint config is a
+  known limitation.
 
 ## Troubleshooting
 
@@ -513,8 +536,10 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `--dist-init-addr`. For single-card local tests, use `--host 127.0.0.1`.
 - **Installation times out or needs offline packages.** Raise
   `TOKENSPEED_PIP_TIMEOUT` (default 600 seconds), set
-  `TOKENSPEED_WHEELHOUSE=/path/to/wheels` (passed to pip as `--find-links`),
-  and rerun `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` with a fresh
+  `TOKENSPEED_WHEELHOUSE=/path/to/wheels` (the installer then forces pip
+  offline with `--no-index` and `--find-links`; the directory must contain all
+  required wheels), and rerun
+  `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` with a fresh
   `TOKENSPEED_VENV_DIR` (delete the previous path first).
 - **`ModuleNotFoundError: No module named 'tokenspeed_engine._native'` or
   `ImportError: cannot import name 'SharedL2Config'`.** The environment is

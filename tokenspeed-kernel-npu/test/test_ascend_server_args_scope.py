@@ -40,8 +40,21 @@ from tokenspeed.runtime.utils.ascend_server_args import (
 from tokenspeed.runtime.utils.server_args import ServerArgs
 
 _LLAMA32_NAME = "Llama-3.2-1B-Instruct"
-_LLAMA32_PATH = "/home/model_weights/Llama-3.2-1B-Instruct"
+_LLAMA32_PATH = "/models/Llama-3.2-1B-Instruct"
 _GPT_OSS = "openai/gpt-oss-20b"
+
+
+def _llama32_config(**overrides):
+    config = {
+        "architectures": ["LlamaForCausalLM"],
+        "model_type": "llama",
+        "vocab_size": 128256,
+        "tie_word_embeddings": True,
+        "hidden_size": 2048,
+        "num_hidden_layers": 16,
+    }
+    config.update(overrides)
+    return config
 
 
 def _platform(*, generation: str = "a2", device_count: int = 8):
@@ -253,7 +266,7 @@ def test_non_a2_generation_skips_validation_and_warns_once(
     ("model", "expected"),
     [
         ("Llama-3.2-1B-Instruct", True),
-        ("/home/model_weights/Llama-3.2-1B-Instruct", True),
+        ("/models/Llama-3.2-1B-Instruct", True),
         ("llama3.2", True),
         ("LLAMA-3.2-1B-INSTRUCT", True),
         ("Llama-3.1-8B-Instruct", False),
@@ -271,15 +284,40 @@ def test_is_llama32_model_probes_local_checkpoint_config(tmp_path):
     renamed = tmp_path / "renamed-checkpoint"
     renamed.mkdir()
     (renamed / "config.json").write_text(
+        json.dumps(_llama32_config()), encoding="utf-8"
+    )
+    assert _is_llama32_model(str(renamed)) is True
+
+    renamed_3b = tmp_path / "renamed-checkpoint-3b"
+    renamed_3b.mkdir()
+    (renamed_3b / "config.json").write_text(
+        json.dumps(_llama32_config(hidden_size=3072, num_hidden_layers=28)),
+        encoding="utf-8",
+    )
+    assert _is_llama32_model(str(renamed_3b)) is True
+
+
+def test_is_llama32_model_rejects_other_llama_configs(tmp_path):
+    other_llama = tmp_path / "renamed-llama31"
+    other_llama.mkdir()
+    (other_llama / "config.json").write_text(
         json.dumps(
-            {
-                "architectures": ["LlamaForCausalLM"],
-                "model_type": "llama",
-            }
+            _llama32_config(
+                hidden_size=4096,
+                num_hidden_layers=32,
+                tie_word_embeddings=False,
+            )
         ),
         encoding="utf-8",
     )
-    assert _is_llama32_model(str(renamed)) is True
+    assert _is_llama32_model(str(other_llama)) is False
+
+    untied = tmp_path / "untied-llama"
+    untied.mkdir()
+    (untied / "config.json").write_text(
+        json.dumps(_llama32_config(tie_word_embeddings=False)), encoding="utf-8"
+    )
+    assert _is_llama32_model(str(untied)) is False
 
 
 def test_is_llama32_model_falls_back_to_basename_on_bad_config(tmp_path):
