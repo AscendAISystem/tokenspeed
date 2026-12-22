@@ -111,6 +111,11 @@ if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
         --no-compile
     )
 else
+    # Export the mirror configuration so nested pip invocations (for example
+    # build-requirement installs run from setup.py) inherit the same indexes.
+    export PIP_TIMEOUT="${TOKENSPEED_PIP_TIMEOUT}"
+    export PIP_INDEX_URL="${TOKENSPEED_PIP_INDEX_URL}"
+    export PIP_EXTRA_INDEX_URL="${TOKENSPEED_ASCEND_PYPI} ${TOKENSPEED_PYTORCH_CPU_INDEX_URL}"
     PIP_ARGS=(
         --timeout "${TOKENSPEED_PIP_TIMEOUT}"
         --index-url "${TOKENSPEED_PIP_INDEX_URL}"
@@ -158,12 +163,13 @@ fi
 # triton==3.5.0 instead of being unpacked in the same pip transaction.
 LOCAL_LOCK="${VENV_DIR}/local.lock"
 REMOTE_LOCK="${VENV_DIR}/remote.lock"
-TRITON_ASCEND_LOCAL="$("${VENV_PYTHON}" - "${LOCK_FILE}" "${TOKENSPEED_WHEELHOUSE}" "${LOCAL_LOCK}" "${REMOTE_LOCK}" <<'PY'
+TRITON_ASCEND_LOCK="${VENV_DIR}/triton-ascend.lock"
+TRITON_ASCEND_LOCAL="$("${VENV_PYTHON}" - "${LOCK_FILE}" "${TOKENSPEED_WHEELHOUSE}" "${LOCAL_LOCK}" "${REMOTE_LOCK}" "${TRITON_ASCEND_LOCK}" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-lock_path, wheelhouse, local_path, remote_path = sys.argv[1:5]
+lock_path, wheelhouse, local_path, remote_path, triton_path = sys.argv[1:6]
 
 
 def norm(value: str) -> str:
@@ -182,6 +188,7 @@ if wheelhouse:
 
 local_lines = []
 remote_lines = []
+triton_line = None
 for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
     line = raw.strip()
     if not line or line.startswith("#"):
@@ -190,11 +197,15 @@ for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
     name, sep, version = requirement.partition("==")
     key = (norm(name), norm(version)) if sep else None
     if key == triton_ascend_key:
+        triton_line = line
         continue
     if key is not None and key in wheel_keys:
         local_lines.append(line)
     else:
         remote_lines.append(line)
+
+if triton_line is None:
+    raise SystemExit("triton-ascend entry not found in dependency lock")
 
 Path(local_path).write_text(
     "".join(f"{line}\n" for line in local_lines), encoding="utf-8"
@@ -202,6 +213,7 @@ Path(local_path).write_text(
 Path(remote_path).write_text(
     "".join(f"{line}\n" for line in remote_lines), encoding="utf-8"
 )
+Path(triton_path).write_text(triton_line + "\n", encoding="utf-8")
 print("1" if triton_ascend_key in wheel_keys else "0")
 PY
 )"
@@ -211,12 +223,16 @@ if [[ -s "${LOCAL_LOCK}" ]]; then
         --no-deps \
         --no-index \
         --find-links "${TOKENSPEED_WHEELHOUSE}" \
+        --require-hashes \
+        --no-build-isolation \
         -r "${LOCAL_LOCK}"
 fi
 if [[ -s "${REMOTE_LOCK}" ]]; then
     "${VENV_PYTHON}" -m pip install \
         "${PIP_ARGS[@]}" \
         --no-deps \
+        --require-hashes \
+        --no-build-isolation \
         -r "${REMOTE_LOCK}"
 fi
 
@@ -227,12 +243,16 @@ if [[ "${TRITON_ASCEND_LOCAL}" == "1" ]]; then
         --no-deps \
         --no-index \
         --find-links "${TOKENSPEED_WHEELHOUSE}" \
-        "triton-ascend==3.2.1"
+        --require-hashes \
+        --no-build-isolation \
+        -r "${TRITON_ASCEND_LOCK}"
 else
     "${VENV_PYTHON}" -m pip install \
         "${PIP_ARGS[@]}" \
         --no-deps \
-        "triton-ascend==3.2.1"
+        --require-hashes \
+        --no-build-isolation \
+        -r "${TRITON_ASCEND_LOCK}"
 fi
 
 # Rebuild the local native extensions from source.

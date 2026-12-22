@@ -1190,10 +1190,11 @@ and always requires an explicit `--dist-init-addr`. See the
 [guide](../guides/llama32-npu.md) for the full two-card commands and port-slot
 notes.
 
-The installer creates a clean venv, installs the pinned lock
+The installer creates a clean venv, installs the hash-pinned lock
 (`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`, with `pytest==8.3.2`
-and without `torchvision`; it excludes the CUDA/RDMA-only wheels
-`tokenspeed-mooncake` and `nvidia-cuda-runtime`, plus `py-spy`), uses the same
+and without `torchvision`; every entry carries a `--hash=sha256` checked with
+`--require-hashes`, and it omits `nvidia-cuda-runtime`, `tokenspeed-mooncake`,
+and `py-spy`), uses the same
 pinned build tools in online and `TOKENSPEED_WHEELHOUSE` offline modes, and
 removes a freshly created venv if installation fails. It generates the C++20
 compiler wrapper `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (handling both
@@ -1208,9 +1209,10 @@ installation or while building `tokenspeed-engine` / `tokenspeed-scheduler`,
 because their C sources must compile with the default compiler (the g++ wrapper
 breaks C compilation). Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
 (`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment) as
-`--index-url`, plus `TOKENSPEED_ASCEND_PYPI` and
-`TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
-`https://download.pytorch.org/whl/cpu`) as `--extra-index-url`;
+`--index-url` and exports it as `PIP_INDEX_URL`, plus `TOKENSPEED_ASCEND_PYPI`
+and `TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
+`https://download.pytorch.org/whl/cpu`) as `--extra-index-url` and
+`PIP_EXTRA_INDEX_URL` so nested pip steps inherit the mirror;
 `TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
 installs. Delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
 Python for serving. Do not substitute the PyPI `tokenspeed-engine` wheel: it
@@ -1251,8 +1253,9 @@ Grammar decoding (F30) validates only `json_schema`; `regex`, `ebnf`, and
 native 128K/131072 context is unvalidated (a 499-token prompt passed the HF
 reference check with max logprob diff 0.0103). Peer prefix
 (`--peer-prefix-*`) and PD/EPD disaggregation (`--disaggregation-mode`) require
-an Ascend-compatible `tokenspeed-mooncake` transport engine and are not
-supported or validated in this environment. Shared L2 (V8), full-vocabulary
+an Ascend-compatible `tokenspeed-mooncake` transport engine; the validated lock
+does not include a `tokenspeed-mooncake` build and these paths are not supported
+or validated in this environment. Shared L2 (V8), full-vocabulary
 binary top-k (V21), and `--numerics rl-bitwise` (V23) are config/library gate
 checks only (configuration and fail-closed behavior); F33 and F36 fail closed
 on Llama-3.2-1B, so they do not claim functional availability, and the NPU data

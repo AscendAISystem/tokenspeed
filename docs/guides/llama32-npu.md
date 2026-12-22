@@ -77,14 +77,16 @@ The script sources CANN's `set_env.sh`, creates a clean venv with
 `TOKENSPEED_PYTHON_BIN` (default `python3`), and installs the version-pinned
 dependency set from
 [`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`](../../tokenspeed-kernel-npu/scripts/ascend-requirements.lock)
-with `--no-deps`. The lock pins exact versions with `==` but does not carry
-`--hash` checksums, so it is version-pinned rather than hash-verified. The lock
+with `--no-deps --require-hashes`. The lock pins exact versions with `==` and
+carries a `--hash=sha256:...` checksum for every requirement, and the installer
+enforces those hashes on every pip step that consumes the lock. The lock
 pins `pytest==8.3.2`, avoiding the `pytest>=9`
 requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
 dependency; CANN's own `@ file://` packages are left to `set_env.sh`. The lock
-also excludes the CUDA/RDMA-only wheels `tokenspeed-mooncake` and
-`nvidia-cuda-runtime`, plus `py-spy`, none of which the validated Llama-3.2 NPU
-path uses. The installer uses the same pinned build tools in online and
+also omits `nvidia-cuda-runtime`, `tokenspeed-mooncake` (the validated path
+does not include an Ascend-compatible `tokenspeed-mooncake` build), and
+`py-spy`, none of which the validated Llama-3.2 NPU path uses. The installer
+uses the same pinned build tools in online and
 `TOKENSPEED_WHEELHOUSE` offline modes, and removes a venv it created if the
 installation fails. The in-repo build declarations share the same validated
 build-tool pins as the Ascend installer (`setuptools==84.2.1`, matching
@@ -94,9 +96,11 @@ Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
 seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
 `https://mirrors.aliyun.com/pypi/simple`, overridable via the environment)
-passed as `--index-url`, `TOKENSPEED_ASCEND_PYPI`,
-`TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
-`https://download.pytorch.org/whl/cpu`) passed as `--extra-index-url`. When
+passed as `--index-url` and exported as `PIP_INDEX_URL`, `TOKENSPEED_ASCEND_PYPI`
+and `TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
+`https://download.pytorch.org/whl/cpu`) passed as `--extra-index-url` and
+exported as `PIP_EXTRA_INDEX_URL`, so nested pip invocations inherit the same
+mirror configuration. When
 `TOKENSPEED_WHEELHOUSE` is non-empty, the installer exports `PIP_NO_INDEX=1`
 and `PIP_FIND_LINKS="$TOKENSPEED_WHEELHOUSE"` and passes
 `--no-index --find-links "$TOKENSPEED_WHEELHOUSE"`, so every pip invocation
@@ -470,7 +474,8 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `ASCEND_RT_VISIBLE_DEVICES` visibility is known.
 - Peer prefix sharing (`--peer-prefix-*`) and PD/EPD disaggregation
   (`--disaggregation-mode`) depend on an Ascend-compatible
-  `tokenspeed-mooncake` transport engine; it is not supported or validated in
+  `tokenspeed-mooncake` transport engine; the validated lock does not include a
+  `tokenspeed-mooncake` build and these paths are not supported or validated in
   the current environment.
 - Asynchronous L3 storage (F14) is validated only with the in-process `memory`
   backend. The Mooncake L3 backend is not installed and is unsupported on this
