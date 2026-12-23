@@ -452,11 +452,15 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 - Sampling: greedy and `ascend_full` probability sampling. `ascend_full`
   non-greedy sampling was exercised only through the portable Torch fallback
   (parameter filtering for temperature/top-k/top-p/min-p, seed reproducibility,
-  and seed-dependent outputs); the native `flash_ops` path is untested. The
-  portable fallback runs automatically whenever `flash_ops` is missing (the
-  sampler logs a `flash_ops is unavailable; using the portable Torch sampling
-  fallbacks` warning; there is no configuration switch to disable the fallback
-  or force the native path). Its top-k and top-p truncate by sorted position,
+  and seed-dependent outputs). The native `flash_ops` sampling path is not
+  supported: it requires the external `flash_ops` package (which provides the
+  six `torch.ops.custom` sampling operators), and that package is not included
+  or provided in this validated environment. Only the portable Torch fallback
+  is supported and validated. The portable fallback runs automatically
+  whenever `flash_ops` is missing (the sampler logs a `flash_ops is
+  unavailable; using the portable Torch sampling fallbacks` warning; there is
+  no configuration switch to disable the fallback or force the native path).
+  Its top-k and top-p truncate by sorted position,
   whereas the reference/native semantics keep every token tied with the
   boundary value; for exact cumulative top-p boundaries without ties the
   fallback matches the reference rule (`cumulative-before < top_p`). Ties are
@@ -561,16 +565,18 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   validated on NPU for this runbook. The runtime only enables pipeline
   parallelism for the `prefill` role, which requires PD/Mooncake.
 - Probability sampling: `ascend_full` non-greedy sampling is validated
-  only through the portable Torch fallback (graph-safe, slower); the native
-  `flash_ops` path is untested, and the fallback runs automatically whenever
-  `flash_ops` is missing (a warning is logged; there is no switch to disable
-  the fallback or force the native path). Its top-k and top-p truncate by
-  sorted position, whereas the reference/native semantics keep every token tied
-  with the boundary value; for exact cumulative top-p boundaries without ties
-  the fallback matches the reference rule (`cumulative-before < top_p`). Tied
-  logits are therefore a known difference and cannot be claimed equivalent.
-  Sampling validation covers only regular distributions without ties. The
-  default command uses greedy decoding (`--sampling-backend greedy`).
+  only through the portable Torch fallback (graph-safe, slower). The native
+  `flash_ops` path is not supported in this validated environment because the
+  external `flash_ops` package is not included or provided; only the portable
+  Torch fallback is supported and validated. The fallback runs automatically
+  whenever `flash_ops` is missing (a warning is logged; there is no switch to
+  disable the fallback or force the native path). Its top-k and top-p truncate
+  by sorted position, whereas the reference/native semantics keep every token
+  tied with the boundary value; for exact cumulative top-p boundaries without
+  ties the fallback matches the reference rule (`cumulative-before < top_p`).
+  Tied logits are therefore a known difference and cannot be claimed
+  equivalent. Sampling validation covers only regular distributions without
+  ties. The default command uses greedy decoding (`--sampling-backend greedy`).
 - Dense TP independent parallelism (`--dense-tp-size` different from
   `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,
   dense TP, and LM-head TP all at 2.

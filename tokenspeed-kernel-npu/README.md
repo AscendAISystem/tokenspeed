@@ -227,12 +227,15 @@ When the `flash_ops` module itself is absent, the sampler uses graph-safe
 portable Torch fallbacks (slower) for top-k/top-p, min-p, `sample_from_probs`,
 and greedy/speculative verification, with empty workspace placeholders. A
 broken `flash_ops` installation still propagates its import error instead of
-degrading. The fallback runs automatically whenever `flash_ops` is missing
-(no configuration switch). Its top-k and top-p truncate by sorted position,
-whereas the reference/native semantics keep every token tied with the boundary
-value; for exact cumulative top-p boundaries without ties the fallback matches
-the reference rule (`cumulative-before < top_p`). Tied logits are therefore a
-known difference and are not claimed equivalent; sampling validation covers
-only regular distributions without ties. Scratch tensors remain caller-owned
-across NPU Graph replay. Apart from the tied-logit difference, caller-supplied
+degrading. The validated TokenSpeed path does not include the external
+`flash_ops` package; native `flash_ops` sampling is therefore not supported in
+this repository/validated environment, and only the portable Torch fallbacks
+are supported/validated. The fallback runs automatically whenever `flash_ops`
+is missing (no configuration switch). Its top-k and top-p truncate by sorted
+position, whereas the reference/native semantics keep every token tied with the
+boundary value; for exact cumulative top-p boundaries without ties the fallback
+matches the reference rule (`cumulative-before < top_p`). Tied logits are
+therefore a known difference and are not claimed equivalent; sampling
+validation covers only regular distributions without ties. Scratch tensors
+remain caller-owned across NPU Graph replay. Apart from the tied-logit difference, caller-supplied
 coins and the existing sampling arithmetic are preserved.

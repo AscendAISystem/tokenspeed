@@ -1288,14 +1288,17 @@ from `--attn-tp-size`) is unverified because the validated TP2 run uses
 attention TP, dense TP, and LM-head TP all at 2. The default command uses greedy
 sampling. Probability sampling validates `ascend_full` non-greedy sampling
 (parameter filtering, seed reproducibility, and seed-dependent outputs) only
-through the portable Torch fallback; the native `flash_ops` path is untested.
-The fallback runs automatically whenever `flash_ops` is missing (no
-configuration switch): its top-k and top-p truncate by sorted position, whereas
-the repository reference/native semantics keep every token tied with the
-boundary value; for exact cumulative top-p boundaries without ties the fallback
-matches the reference rule (`cumulative-before < top_p`), so tied logits are a
-known difference and cannot be claimed equivalent. Sampling validation covers
-only regular distributions without ties.
+through the portable Torch fallback. The native `flash_ops` sampling path is
+not supported: it requires the external `flash_ops` package (which provides the
+six `torch.ops.custom` sampling operators), and that package is not included or
+provided in this validated environment; only the portable Torch fallback is
+supported and validated. The fallback runs automatically whenever `flash_ops`
+is missing (no configuration switch): its top-k and top-p truncate by sorted
+position, whereas the repository reference/native semantics keep every token
+tied with the boundary value; for exact cumulative top-p boundaries without
+ties the fallback matches the reference rule (`cumulative-before < top_p`), so
+tied logits are a known difference and cannot be claimed equivalent. Sampling
+validation covers only regular distributions without ties.
 Observability
 validation covers `/metrics`, request statistics, and the profiler module only;
 OTLP traces and `--kv-events-config` are unverified. Overlap scheduling covers
@@ -1994,7 +1997,8 @@ Known limitations on 910B3:
   always performs argmax, so send `temperature=0`. `ascend_full` non-greedy
   sampling uses graph-safe portable Torch fallbacks when the external
   `flash_ops` package is absent (slower); the native `flash_ops` path is not
-  validated for this recipe.
+  supported for this recipe (the external flash_ops package is not
+  included/provided); only the portable Torch fallback is validated.
 - Decode ACL Graph capture works. Before each replay the runtime updates the
   FIA KV lengths per captured record, so paged decode stays correct across
   batches.
