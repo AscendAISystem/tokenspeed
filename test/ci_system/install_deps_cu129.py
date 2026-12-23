@@ -209,7 +209,7 @@ def install(workspace: Path, cuda_home: Path, constraints: Path) -> None:
         flush=True,
     )
 
-    pip_install(["--upgrade", "pip", "setuptools==84.2.1", "wheel", "packaging"], PYPI)
+    pip_install(["--upgrade", "pip", "setuptools==83.0.0", "wheel", "packaging"], PYPI)
     requirements = kernel_requirements(workspace)
     pip_install(["torch", "torchvision"], PYTORCH)
 

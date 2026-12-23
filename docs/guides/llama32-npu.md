@@ -88,10 +88,12 @@ does not include an Ascend-compatible `tokenspeed-mooncake` build), and
 `py-spy`, none of which the validated Llama-3.2 NPU path uses. The installer
 uses the same pinned build tools in online and
 `TOKENSPEED_WHEELHOUSE` offline modes, and removes a venv it created if the
-installation fails. The in-repo build declarations share the same validated
-build-tool pins as the Ascend installer (`setuptools==84.2.1`, matching
-`tokenspeed-spdlog==1.17.0` in the lock); keep them synchronized when those pins
-change.
+installation fails. The installer lock pins its own validated build-tool set
+(`setuptools==84.2.1`, `tokenspeed-spdlog==1.17.0`, and the CMake/nanobind
+helpers) and installs the in-repo editable packages with
+`--no-build-isolation`, so repository build-system pins (the upstream defaults
+`setuptools==83.0.0` / `tokenspeed-spdlog==1.15.1`) are not used on the
+validated installer path.
 Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
 seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
@@ -424,12 +426,15 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   non-greedy sampling was exercised only through the portable Torch fallback
   (parameter filtering for temperature/top-k/top-p/min-p, seed reproducibility,
   and seed-dependent outputs); the native `flash_ops` path is untested. The
-  portable fallback is enabled only when `flash_ops` is missing; its top-k
-  sorted-position truncation and top-p cumulative-before `< top_p` cutoff differ
-  from the reference/native semantics (all top-k ties kept, top-p cumulative
-  threshold `>=`) for tied logits or exact cumulative boundaries (see the known
-  limitations below). Sampling validation covers only regular distributions
-  without ties or exact boundaries. The default command above uses greedy.
+  portable fallback runs automatically whenever `flash_ops` is missing (the
+  sampler logs a `flash_ops is unavailable; using the portable Torch sampling
+  fallbacks` warning; there is no configuration switch to disable the fallback
+  or force the native path). Its top-k sorted-position truncation and top-p
+  cumulative-before `< top_p` cutoff differ from the reference/native semantics
+  (all top-k ties kept, top-p cumulative threshold `>=`) for tied logits or
+  exact cumulative boundaries (see the known limitations below). Sampling
+  validation covers only regular distributions without ties or exact
+  boundaries. The default command above uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
   functional availability): Shared L2 config contract (V8), full-vocabulary
   binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
@@ -519,8 +524,9 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   parallelism for the `prefill` role, which requires PD/Mooncake.
 - Probability sampling (F23): `ascend_full` non-greedy sampling is validated
   only through the portable Torch fallback (graph-safe, slower); the native
-  `flash_ops` path is untested, and the fallback is enabled only when
-  `flash_ops` is missing. Its top-k truncates by sorted position and its top-p
+  `flash_ops` path is untested, and the fallback runs automatically whenever
+  `flash_ops` is missing (a warning is logged; there is no switch to disable
+  the fallback or force the native path). Its top-k truncates by sorted position and its top-p
   keeps cumulative-before `< top_p`, unlike the repository reference/native
   semantics (all tied top-k values kept; top-p cumulative threshold `>=`), so
   tied logits or exact cumulative boundaries are a known difference and cannot
