@@ -99,6 +99,9 @@ else
     test/runtime/test_npu_version_evidence.py \
     test/runtime/test_npu_remediation_contracts.py \
     tokenspeed-kernel-npu/test/test_ascend_server_args_scope.py \
-    tokenspeed-kernel-npu/test/test_sampling_portable_fallback.py \
+    tokenspeed-kernel-npu/test/test_sampling_portable_fallback.py
+  # Run the kernel layout test separately: its conftest shares the module name
+  # `test.conftest` with other test paths in a single pytest invocation.
+  "$NPU_VENV_PYTHON" -m pytest -p no:cacheprovider -q \
     tokenspeed-kernel/test/npu/test_torch_mm_layout.py
 fi
