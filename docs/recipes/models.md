@@ -1132,12 +1132,12 @@ Llama-2 / Llama-3 / Llama-3.1 / Llama-3.2 family declared as
 other model sizes are unverified.
 
 The validated environment is Linux aarch64, Ascend 910B3 / A2, CANN 9.2.0,
-Python 3.12.15, PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0,
-Transformers 5.12.0, Triton 3.5.0 (`pip` metadata; Triton-Ascend 3.2.1 is
-installed last and overlays the runtime files, so `triton.__version__` reports
-`3.2.0`), and Triton-Ascend 3.2.1. From the repository root, install the Ascend
-dependencies with the clean-venv installer, source CANN, expose the source
-packages, and raise the locked-memory limit:
+Python 3.12 (validated 3.12.15), PyTorch 2.14.0+cpu with matching `torch_npu`
+2.14.0, Transformers 5.12.0, Triton 3.5.0 (`pip` metadata; Triton-Ascend 3.2.1
+is installed last and overlays the runtime files, so `triton.__version__`
+reports `3.2.0`), and Triton-Ascend 3.2.1. From the repository root, install the
+Ascend dependencies with the clean-venv installer, source CANN, expose the
+source packages, and raise the locked-memory limit:
 
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
@@ -1194,13 +1194,20 @@ The installer creates a clean venv, installs the hash-pinned lock
 (`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`, with `pytest==8.3.2`
 and without `torchvision`; every entry carries a `--hash=sha256` checked with
 `--require-hashes`, and it omits `nvidia-cuda-runtime`, `tokenspeed-mooncake`,
-and `py-spy`), uses the same
-pinned build tools in online and `TOKENSPEED_WHEELHOUSE` offline modes, and
-removes a freshly created venv if installation fails. It generates the C++20
-compiler wrapper `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (handling both
+and `py-spy`). Its build-tool set is also hash-pinned: six build tools
+(`setuptools==84.2.1`, `wheel==0.48.0`, `cmake==4.4.4`, `nanobind==3.1.0`,
+`scikit-build-core==1.2.0`, `pathspec==1.1.1`) are listed with `--hash=sha256`
+in `tokenspeed-kernel-npu/scripts/ascend-build-tools.lock` and installed with
+`--require-hashes --no-deps --only-binary=:all:`, while the other four
+(`packaging==26.4`, `ninja==1.13.2`, `pybind11==3.1.0`,
+`tokenspeed-spdlog==1.17.0`) are hash-pinned in `ascend-requirements.lock`; all
+ten build tools are hash-verified. The installer uses the same pinned build
+tools in online and `TOKENSPEED_WHEELHOUSE` offline modes, and removes a freshly
+created venv if installation fails. It generates the
+C++20 compiler wrapper `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (handling both
 `-std=c++17` and `-std=gnu++17`), rebuilds `tokenspeed-engine` and
-`tokenspeed-scheduler` from source, verifies every pinned lock version via
-`importlib.metadata`, and checks the imports, native artifacts,
+`tokenspeed-scheduler` from source, verifies every pinned version in both lock
+files via `importlib.metadata`, and checks the imports, native artifacts,
 `tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
 exiting. Prefix Triton JIT compilation or
 `test/ci_system/verify_triton_ascend.py` with
@@ -1213,8 +1220,11 @@ breaks C compilation). Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
 and `TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
 `https://download.pytorch.org/whl/cpu`) as `--extra-index-url` and
 `PIP_EXTRA_INDEX_URL` so nested pip steps inherit the mirror;
-`TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline
-installs. Delete any previous `TOKENSPEED_VENV_DIR` first. Reuse that venv's
+`TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline pip
+installs (a fully offline build still needs cached cargo crates and the pinned
+xgrammar source, or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR`). `CARGO_BUILD_JOBS`
+(default `8`) bounds Rust build parallelism. Delete any previous
+`TOKENSPEED_VENV_DIR` first. Reuse that venv's
 Python for serving. Do not substitute the PyPI `tokenspeed-engine` wheel: it
 lacks `SharedL2Config`, which the current runtime imports. See the
 [guide](../guides/llama32-npu.md#install-the-ascend-dependencies) for
@@ -1233,12 +1243,13 @@ deployment prerequisites and policies.
 
 The validated Llama-3.2 path supports only unquantized BF16 weights
 (`--dtype bfloat16` or `auto`) and a BF16 KV cache (`--kv-cache-dtype auto` or
-`bfloat16`); other dtypes, quantization formats, and KV-cache precisions are
-rejected at Llama-3.2 startup. Other NPU models keep their existing
-quantization support (for example GPT-OSS `--quantization mxfp4`).
-`--load-format runai_streamer` is rejected for Llama-3.2 on NPU; argparse
-accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`, and
-`extensible`, and the Llama-3.2 NPU validation rejects only `runai_streamer`.
+`bfloat16`); on Ascend A2, Llama-3.2 startup validation rejects other dtypes,
+quantization formats, and KV-cache precisions. Other NPU models keep their
+existing quantization support (for example GPT-OSS `--quantization mxfp4`).
+`--load-format runai_streamer` is rejected for Llama-3.2 on Ascend A2 by
+startup validation; argparse accepts `auto`, `safetensors`, `pt`,
+`runai_streamer`, `npcache`, `dummy`, and `extensible`, and the Llama-3.2 A2
+startup validation rejects only `runai_streamer`.
 Only `auto` is exercised here; other non-rejected formats are unvalidated on
 NPU. Asynchronous L3 storage (F14) is validated only with the in-process
 `memory` backend; the Mooncake backend is not installed or supported. Chunked
@@ -1271,12 +1282,13 @@ TP, dense TP, and LM-head TP all at 2 (V3). The default command uses greedy
 sampling. Probability sampling (F23) validates `ascend_full` non-greedy sampling
 (parameter filtering, seed reproducibility, and seed-dependent outputs) only
 through the portable Torch fallback; the native `flash_ops` path is untested.
-The fallback is enabled only when `flash_ops` is missing: its top-k truncates
-by sorted position and its top-p keeps cumulative-before `< top_p`, unlike the
-repository reference/native semantics (all tied top-k values kept; top-p
-cumulative threshold `>=`), so tied logits or exact cumulative boundaries are a
+The fallback runs automatically whenever `flash_ops` is missing (no
+configuration switch): its top-k and top-p truncate by sorted position, whereas
+the repository reference/native semantics keep every token tied with the
+boundary value; for exact cumulative top-p boundaries without ties the fallback
+matches the reference rule (`cumulative-before < top_p`), so tied logits are a
 known difference and cannot be claimed equivalent. Sampling validation covers
-only regular distributions without ties or exact boundaries.
+only regular distributions without ties.
 Observability
 validation covers `/metrics`, request statistics, and the profiler module only;
 OTLP traces and `--kv-events-config` are unverified. Overlap scheduling is

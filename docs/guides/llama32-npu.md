@@ -14,9 +14,10 @@ and the parameter reference in
 - CANN 9.2.0 installed at `/usr/local/Ascend/cann-9.2.0`. Export
   `TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0` (the installer defaults to
   this path and fails if its `set_env.sh` is missing).
-- Python 3.12.15 available as `python3` (`TOKENSPEED_PYTHON_BIN`) for the
-  installer to create a fresh virtual environment. The pinned lock installs
-  PyTorch 2.14.0+cpu with matching `torch_npu` 2.14.0.
+- Python 3.12 (validated 3.12.15) available as `python3`
+  (`TOKENSPEED_PYTHON_BIN`) for the installer to create a fresh virtual
+  environment. The pinned lock installs PyTorch 2.14.0+cpu with matching
+  `torch_npu` 2.14.0.
 - Before running the installer, run `ulimit -l unlimited` in the same shell.
   Containers default to a 64 KiB locked-memory limit; the installer ends by
   running `test/ci_system/verify_triton_ascend.py`, which allocates Ascend
@@ -32,7 +33,9 @@ and the parameter reference in
 - Build prerequisites for `tokenspeed-engine` when it is compiled from source:
   a Rust toolchain (`cargo`), CMake, OpenSSL development headers, Python
   development headers, and network access to fetch the pinned xgrammar source.
-  See [`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building)
+  `CARGO_BUILD_JOBS` (default `8` in the installer) bounds parallel Rust build
+  jobs. See
+  [`tokenspeed-engine/README.md`](../../tokenspeed-engine/README.md#building)
   for the full list.
 - The Llama-3.2-1B-Instruct checkpoint on local disk.
 - The pinned lock already installs `torch-npu-memory-saver==0.1.6`. For
@@ -85,15 +88,21 @@ requirement in `python/pyproject.toml`, and omits the incompatible `torchvision`
 dependency; CANN's own `@ file://` packages are left to `set_env.sh`. The lock
 also omits `nvidia-cuda-runtime`, `tokenspeed-mooncake` (the validated path
 does not include an Ascend-compatible `tokenspeed-mooncake` build), and
-`py-spy`, none of which the validated Llama-3.2 NPU path uses. The installer
-uses the same pinned build tools in online and
-`TOKENSPEED_WHEELHOUSE` offline modes, and removes a venv it created if the
-installation fails. The installer lock pins its own validated build-tool set
-(`setuptools==84.2.1`, `tokenspeed-spdlog==1.17.0`, and the CMake/nanobind
-helpers) and installs the in-repo editable packages with
-`--no-build-isolation`, so repository build-system pins (the upstream defaults
-`setuptools==83.0.0` / `tokenspeed-spdlog==1.15.1`) are not used on the
-validated installer path.
+`py-spy`, none of which the validated Llama-3.2 NPU path uses.
+The installer's validated build-tool set is split across two hash-pinned locks:
+six build tools (`setuptools==84.2.1`, `wheel==0.48.0`, `cmake==4.4.4`,
+`nanobind==3.1.0`, `scikit-build-core==1.2.0`, `pathspec==1.1.1`) are listed
+with `--hash=sha256` in
+[`tokenspeed-kernel-npu/scripts/ascend-build-tools.lock`](../../tokenspeed-kernel-npu/scripts/ascend-build-tools.lock)
+and installed with `--require-hashes --no-deps --only-binary=:all:`, while the
+other four (`packaging==26.4`, `ninja==1.13.2`, `pybind11==3.1.0`,
+`tokenspeed-spdlog==1.17.0`) are hash-pinned in `ascend-requirements.lock`; all
+ten build tools are therefore hash-verified. Both locks are installed the same
+way in online and `TOKENSPEED_WHEELHOUSE` offline modes, and the installer
+installs the in-repo editable packages with `--no-build-isolation`, so
+repository build-system pins (the upstream defaults `setuptools==83.0.0` /
+`tokenspeed-spdlog==1.15.1`) are not used on the validated installer path. It
+removes a venv it created if the installation fails.
 Each pip step uses `TOKENSPEED_PIP_TIMEOUT` (default `600`
 seconds),
 `TOKENSPEED_PIP_INDEX_URL` (default
@@ -107,7 +116,12 @@ mirror configuration. When
 and `PIP_FIND_LINKS="$TOKENSPEED_WHEELHOUSE"` and passes
 `--no-index --find-links "$TOKENSPEED_WHEELHOUSE"`, so every pip invocation
 (including nested build-requirement installs) resolves offline from that
-directory; provide a complete wheel set there.
+directory; provide a complete wheel set there. Pip/wheelhouse mode covers
+Python packages only: `tokenspeed-engine` is still built from source
+(`cargo build --release --locked`) and fetches the pinned xgrammar source
+unless the cargo cache is populated and `FETCHCONTENT_SOURCE_DIR_XGRAMMAR`
+points at a local copy; provide those inputs separately for a fully offline
+install.
 
 For Triton-Ascend compilation, the script generates a C++20 compiler wrapper at
 `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (rewriting `-std=c++17` to `-std=c++20`
@@ -126,12 +140,13 @@ The script then removes stale `tokenspeed-engine` / `tokenspeed-scheduler` build
 outputs and reinstalls `tokenspeed-kernel-npu`, `tokenspeed-scheduler`,
 `tokenspeed-engine`, `tokenspeed-kernel/python`, and `python` from this checkout
 in editable mode with `--no-build-isolation --no-deps`. Before exiting, it
-verifies every pinned lock version via `importlib.metadata` (editable local
-packages rebuilt from this checkout are exempt) and fails unless all of the
-following pass: importing `tokenspeed`, `tokenspeed_kernel`,
-`tokenspeed_kernel_npu`, and `tokenspeed_engine`; verifying
-`tokenspeed-scheduler==0.1.58`; finding the three `tokenspeed-engine` native
-artifacts (`_native*.so`, `_host*.so`, `bin/ts-host`); `python -m
+verifies every pinned version in both lock files (112 in
+`ascend-requirements.lock` plus 6 in `ascend-build-tools.lock`, 118 total) via
+`importlib.metadata` (editable local packages rebuilt from this checkout are
+exempt) and fails unless all of the following pass: importing `tokenspeed`,
+`tokenspeed_kernel`, `tokenspeed_kernel_npu`, and `tokenspeed_engine`;
+verifying `tokenspeed-scheduler==0.1.58`; finding the three `tokenspeed-engine`
+native artifacts (`_native*.so`, `_host*.so`, `bin/ts-host`); `python -m
 tokenspeed.cli env`; and `test/ci_system/verify_triton_ascend.py`.
 
 To re-check manually with the venv interpreter:
@@ -149,8 +164,9 @@ Do not substitute the PyPI `tokenspeed-engine` wheel: the published wheel lacks
 
 `test/ci_system/install_triton_ascend.sh` is kept for the other NPU recipes, but
 it is not the Llama-3.2 installer: it does not create a clean venv, use the
-pinned lock, generate the C++20 `CC` wrapper, or rebuild the engine/scheduler
-from source.
+pinned lock, or generate the C++20 `CC` wrapper. It editable-installs the
+repository packages (including `tokenspeed-engine` and `tokenspeed-scheduler`)
+into the active interpreter without cleaning prior build outputs.
 
 ## Configure the environment
 
@@ -375,11 +391,8 @@ python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
   --port 31889
 ```
 
-Port slots: choose a free HTTP `--port` for each running instance (the
-examples use `31889`; the clean-environment validation runs used `32101`,
-`32102`, `32103`, `32104`, `32307`, `32450`, and `32458` across separate cases,
-while other cases used the `32210`–`32458` range), and for DP2 choose a free
-`--dist-init-addr` base port. The `--dist-init-addr` port is the base of a
+Port slots: choose a free HTTP `--port` and a free `--dist-init-addr` base port
+for each running instance (the examples use `31889`). The `--dist-init-addr` port is the base of a
 small control-plane port cluster (the rendezvous port plus nearby derived
 ports); on a single node a busy cluster is scanned forward in steps of 10, so
 give each concurrent instance its own free cluster and HTTP port. On a shared
@@ -411,7 +424,9 @@ curl http://127.0.0.1:31889/v1/chat/completions \
 
 - Single NPU: eager serving (V1), decode ACL Graph capture/replay (V2),
   prefix cache, Host L2 KV store, Host L3 store (`memory` backend only), disk
-  tier, chunked prefill, mixed batch/overlap, retraction, memory saver (V18;
+  tier, chunked prefill (executes; output equivalence with unchunked prefill
+  is unresolved; see Known limitations), mixed batch/overlap, retraction,
+  memory saver (V18;
   deployment prerequisites in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md)), grammar
   (`json_schema` only), observability, and long context (8K config validation
@@ -429,12 +444,13 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   portable fallback runs automatically whenever `flash_ops` is missing (the
   sampler logs a `flash_ops is unavailable; using the portable Torch sampling
   fallbacks` warning; there is no configuration switch to disable the fallback
-  or force the native path). Its top-k sorted-position truncation and top-p
-  cumulative-before `< top_p` cutoff differ from the reference/native semantics
-  (all top-k ties kept, top-p cumulative threshold `>=`) for tied logits or
-  exact cumulative boundaries (see the known limitations below). Sampling
-  validation covers only regular distributions without ties or exact
-  boundaries. The default command above uses greedy.
+  or force the native path). Its top-k and top-p truncate by sorted position,
+  whereas the reference/native semantics keep every token tied with the
+  boundary value; for exact cumulative top-p boundaries without ties the
+  fallback matches the reference rule (`cumulative-before < top_p`). Ties are
+  therefore a known difference (see the known limitations below). Sampling
+  validation covers only regular distributions without ties. The default
+  command above uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
   functional availability): Shared L2 config contract (V8), full-vocabulary
   binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
@@ -446,26 +462,28 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   quantization, prefill ACL Graph, online weight update execution (see below),
   and performance/accuracy guarantees beyond the partial validation described
   below.
-- Accuracy (2026-12-22): the basic 2-prompt greedy smoke passed (top-1 32/32
+- Accuracy: the basic 2-prompt greedy smoke passed (top-1 32/32
   and 8/8; max abs logprob diff 0.038 and 0.028; mean 0.0046 and 0.0036).
   Extended validation captured 41 requests against 35 HuggingFace BF16
   evaluations: 25 passed / 10 exceeded thresholds (greedy 16/23, sampling
   9/12; graph decode 3/3 and DP2 3/3 matched eager; TP2 3/4 with outputs
   matching eager but multiturn logprob max 0.0895 vs HF and 0.1023 vs eager,
   above the 0.05 threshold). There is no NVIDIA GPU baseline; accuracy is
-  therefore partially validated and does not claim a full pass.
+  therefore partially validated and does not claim a full pass. The residual
+  over-threshold items and the chunked-vs-unchunked divergence remain known
+  limitations of this validated path.
 
 ## Supported scope and known limitations
 
 - The validated Llama-3.2 path runs unquantized BF16 original weights (leave
   `--quantization` unset) with `--dtype bfloat16` or `auto` and a BF16 KV cache
-  (`--kv-cache-dtype auto` or `bfloat16`); Llama-3.2 NPU startup validation
-  rejects other dtypes, quantization formats, and other KV-cache precisions.
-  Other NPU models keep their existing quantization behavior (for example, the
-  GPT-OSS recipe still uses `--quantization mxfp4`).
-- For Llama-3.2, `--load-format runai_streamer` is rejected on NPU. The CLI
-  accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`,
-  and `extensible`; the Llama-3.2 NPU validation rejects only
+  (`--kv-cache-dtype auto` or `bfloat16`); on Ascend A2, Llama-3.2 NPU startup
+  validation rejects other dtypes, quantization formats, and other KV-cache
+  precisions. Other NPU models keep their existing quantization behavior (for
+  example, the GPT-OSS recipe still uses `--quantization mxfp4`).
+- For Llama-3.2, `--load-format runai_streamer` is rejected on Ascend A2. The
+  CLI accepts `auto`, `safetensors`, `pt`, `runai_streamer`, `npcache`, `dummy`,
+  and `extensible`; the Llama-3.2 A2 startup validation rejects only
   `runai_streamer`. This guide only exercises `auto`, so the other non-rejected
   formats are unvalidated on NPU.
 - `--gpu-memory-utilization` defaults to `0.95` on NPU and is expressed as a
@@ -526,13 +544,13 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   only through the portable Torch fallback (graph-safe, slower); the native
   `flash_ops` path is untested, and the fallback runs automatically whenever
   `flash_ops` is missing (a warning is logged; there is no switch to disable
-  the fallback or force the native path). Its top-k truncates by sorted position and its top-p
-  keeps cumulative-before `< top_p`, unlike the repository reference/native
-  semantics (all tied top-k values kept; top-p cumulative threshold `>=`), so
-  tied logits or exact cumulative boundaries are a known difference and cannot
-  be claimed equivalent. Sampling validation covers only regular distributions
-  without ties or exact boundaries. The default command uses greedy decoding
-  (`--sampling-backend greedy`).
+  the fallback or force the native path). Its top-k and top-p truncate by
+  sorted position, whereas the reference/native semantics keep every token tied
+  with the boundary value; for exact cumulative top-p boundaries without ties
+  the fallback matches the reference rule (`cumulative-before < top_p`). Tied
+  logits are therefore a known difference and cannot be claimed equivalent.
+  Sampling validation covers only regular distributions without ties. The
+  default command uses greedy decoding (`--sampling-backend greedy`).
 - Dense TP independent parallelism (`--dense-tp-size` different from
   `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,
   dense TP, and LM-head TP all at 2 (V3).

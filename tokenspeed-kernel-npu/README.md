@@ -14,8 +14,9 @@ block implementations. Decode and schedule calls require an explicit
 `block_draft` value: `False` for ordinary decode and `True` for draft blocks.
 
 For development from this repository, the validated Llama-3.2 Ascend installer
-is `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` (fresh venv, pinned
-`scripts/ascend-requirements.lock`, CANN 9.2.0 / PyTorch 2.14 stack; see the
+is `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` (fresh venv,
+hash-pinned `scripts/ascend-requirements.lock` and
+`scripts/ascend-build-tools.lock`, CANN 9.2.0 / PyTorch 2.14 stack; see the
 [Llama-3.2 NPU guide](../docs/guides/llama32-npu.md)). The legacy setup script
 below targets the CANN 9.0 / PyTorch 2.9 stack:
 
@@ -23,15 +24,15 @@ below targets the CANN 9.0 / PyTorch 2.9 stack:
 test/ci_system/install_triton_ascend.sh
 ```
 
-The validated stack is CANN 9.0.0, PyTorch 2.9.0, `torch_npu` 2.9.0.post2,
+The legacy stack is CANN 9.0.0, PyTorch 2.9.0, `torch_npu` 2.9.0.post2,
 Transformers 5.12.0, Triton 3.2.0, and Triton-Ascend 3.2.1. The setup script
-records every Python package mutation needed by this Ascend path, including the
+records every Python package mutation needed by that Ascend path, including the
 `apache-tvm-ffi==0.1.13.post3` build dependency and editable install of this
-package. GPT-OSS validation used a newer stack, CANN 9.2.0 with PyTorch 2.10.0,
-`torch_npu` 2.10.0, and Triton-Ascend 3.2.2; the base stack above stays on CANN
-9.0.0. Request the Triton-Ascend version with
-`TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2`, and see the
-[GPT-OSS NPU guide](../docs/guides/gpt-oss-npu.md) for the full environment.
+package. GPT-OSS validation used CANN 9.2.0 with PyTorch 2.10.0, `torch_npu`
+2.10.0, and Triton-Ascend 3.2.2 (request it with
+`TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2`; see the
+[GPT-OSS NPU guide](../docs/guides/gpt-oss-npu.md)). The Llama-3.2 path instead
+uses the CANN 9.2.0 / PyTorch 2.14 stack from `install_ascend_env.sh`.
 
 For the optional Ascend Memory Saver package, PTA requirements and startup
 instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
@@ -218,12 +219,12 @@ When the `flash_ops` module itself is absent, the sampler uses graph-safe
 portable Torch fallbacks (slower) for top-k/top-p, min-p, `sample_from_probs`,
 and greedy/speculative verification, with empty workspace placeholders. A
 broken `flash_ops` installation still propagates its import error instead of
-degrading. The fallback is enabled only when `flash_ops` is missing: its top-k
-truncates by sorted position and its top-p keeps cumulative-before `< top_p`,
-whereas the reference/native semantics keep all top-k ties and use the top-p
-cumulative threshold `>=`. Tied logits or exact cumulative boundaries are a
+degrading. The fallback runs automatically whenever `flash_ops` is missing
+(no configuration switch). Its top-k and top-p truncate by sorted position,
+whereas the reference/native semantics keep every token tied with the boundary
+value; for exact cumulative top-p boundaries without ties the fallback matches
+the reference rule (`cumulative-before < top_p`). Tied logits are therefore a
 known difference and are not claimed equivalent; sampling validation covers
-only regular distributions without ties or exact boundaries. Scratch tensors
-remain caller-owned across NPU Graph replay. Apart from those known
-tie/exact-boundary differences, caller-supplied coins and the existing sampling
-arithmetic are preserved.
+only regular distributions without ties. Scratch tensors remain caller-owned
+across NPU Graph replay. Apart from the tied-logit difference, caller-supplied
+coins and the existing sampling arithmetic are preserved.

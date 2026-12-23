@@ -125,29 +125,27 @@ else
     )
 fi
 
-BUILD_TOOLS=(
-    "setuptools==84.2.1"
-    "wheel==0.48.0"
-    "packaging==26.4"
-    "cmake==4.4.4"
-    "ninja==1.13.2"
-    "nanobind==3.1.0"
-    "scikit-build-core==1.2.0"
-    "pathspec==1.1.1"
-    "pybind11==3.1.0"
-    "tokenspeed-spdlog==1.17.0"
-)
+BUILD_TOOLS_LOCK="${SCRIPT_DIR}/ascend-build-tools.lock"
+if [[ ! -r "${BUILD_TOOLS_LOCK}" ]]; then
+    echo "Build-tool lock not found: ${BUILD_TOOLS_LOCK}" >&2
+    exit 1
+fi
 
 if [[ -n "${TOKENSPEED_WHEELHOUSE}" ]]; then
     "${VENV_PYTHON}" -m pip install \
         --no-index \
-        --no-deps \
         --find-links "${TOKENSPEED_WHEELHOUSE}" \
-        "${BUILD_TOOLS[@]}"
+        --require-hashes \
+        --no-deps \
+        --only-binary=:all: \
+        -r "${BUILD_TOOLS_LOCK}"
 else
     "${VENV_PYTHON}" -m pip install \
         "${PIP_ARGS[@]}" \
-        "${BUILD_TOOLS[@]}"
+        --require-hashes \
+        --no-deps \
+        --only-binary=:all: \
+        -r "${BUILD_TOOLS_LOCK}"
 fi
 
 LOCK_FILE="${SCRIPT_DIR}/ascend-requirements.lock"
@@ -284,16 +282,21 @@ done
 # Fail the install when any pinned lock entry is missing or resolves to a
 # different version. Editable local packages rebuilt from this checkout keep
 # working-tree metadata and are exempt from the pin check.
-"${VENV_PYTHON}" - "${LOCK_FILE}" <<'PY'
+"${VENV_PYTHON}" - "${LOCK_FILE}" "${BUILD_TOOLS_LOCK}" <<'PY'
 import importlib.metadata as metadata
 import json
 import re
 import sys
 from pathlib import Path
 
-lock_path = sys.argv[1]
+lock_paths = sys.argv[1:]
 failures = []
 verified = 0
+seen_versions = {}
+
+
+def norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def is_editable(dist) -> bool:
@@ -307,27 +310,41 @@ def is_editable(dist) -> bool:
     return bool(info.get("dir_info", {}).get("editable"))
 
 
-for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
-    line = raw.strip()
-    if not line or line.startswith("#"):
-        continue
-    requirement = re.split(r"\s+--hash=", line, maxsplit=1)[0].strip()
-    name, sep, expected = requirement.partition("==")
-    if not sep:
-        failures.append(f"unparsable lock entry: {raw!r}")
-        continue
-    name = name.strip()
-    expected = expected.strip()
-    try:
-        dist = metadata.distribution(name)
-    except metadata.PackageNotFoundError:
-        failures.append(f"missing {name}=={expected}")
-        continue
-    if is_editable(dist):
-        continue
-    if dist.version != expected:
-        failures.append(f"{name}: expected {expected}, installed {dist.version}")
-    verified += 1
+for lock_path in lock_paths:
+    file_verified = 0
+    for raw in Path(lock_path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        requirement = re.split(r"\s+--hash=", line, maxsplit=1)[0].strip()
+        name, sep, expected = requirement.partition("==")
+        if not sep:
+            failures.append(f"unparsable lock entry in {lock_path}: {raw!r}")
+            continue
+        name = name.strip()
+        expected = expected.strip()
+        key = norm(name)
+        if key in seen_versions:
+            if seen_versions[key] != expected:
+                failures.append(
+                    f"{name}: conflicting versions {seen_versions[key]} and "
+                    f"{expected} across lock files"
+                )
+            continue
+        seen_versions[key] = expected
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            failures.append(f"missing {name}=={expected}")
+            continue
+        if is_editable(dist):
+            continue
+        if dist.version != expected:
+            failures.append(f"{name}: expected {expected}, installed {dist.version}")
+            continue
+        verified += 1
+        file_verified += 1
+    print(f"Verified {file_verified} pinned dependencies from {lock_path}")
 
 if failures:
     print("Lock verification failed:", file=sys.stderr)
@@ -335,7 +352,10 @@ if failures:
         print(f"  - {failure}", file=sys.stderr)
     sys.exit(1)
 
-print(f"Verified {verified} pinned dependencies from {lock_path}")
+print(
+    f"Verified {verified} pinned dependencies total across "
+    f"{len(lock_paths)} lock files"
+)
 PY
 
 export PYTHONPATH="${REPO_ROOT}/python:${REPO_ROOT}/tokenspeed-kernel/python:${REPO_ROOT}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
