@@ -97,5 +97,8 @@ else
     test/runtime/test_longcat_ngram_history_embedding.py \
     test/runtime/test_ascend_dsa_cache_npu.py \
     test/runtime/test_npu_version_evidence.py \
-    test/runtime/test_npu_remediation_contracts.py
+    test/runtime/test_npu_remediation_contracts.py \
+    tokenspeed-kernel-npu/test/test_ascend_server_args_scope.py \
+    tokenspeed-kernel-npu/test/test_sampling_portable_fallback.py \
+    tokenspeed-kernel/test/npu/test_torch_mm_layout.py
 fi
