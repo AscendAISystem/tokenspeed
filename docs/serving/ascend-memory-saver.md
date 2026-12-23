@@ -13,7 +13,11 @@ separately for resident executables, HCCL workspaces and live unmanaged allocati
 > path uses the CANN 9.2.0 / PyTorch 2.14 clean-venv installer
 > (`tokenspeed-kernel-npu/scripts/install_ascend_env.sh` and its lock, which
 > already pins `torch-npu-memory-saver==0.1.6`); see the
-> [Llama-3.2 NPU guide](../guides/llama32-npu.md) for that path.
+> [Llama-3.2 NPU guide](../guides/llama32-npu.md) for that path. The PTA
+> backports listed below apply only to the older CANN 9.0 / PyTorch 2.9 stack;
+> the CANN 9.2 / PyTorch 2.14 stack from `install_ascend_env.sh` already
+> includes those changes and needs only protocol 3, the policies,
+> `torch-npu-memory-saver==0.1.6`, and the five environment variables.
 
 The primary baseline is single-host Atlas A2 (Ascend 910B3), Linux aarch64,
 Python 3.12, PyTorch `2.9.0+cpu`, PTA `2.9.0-730` plus exactly six official

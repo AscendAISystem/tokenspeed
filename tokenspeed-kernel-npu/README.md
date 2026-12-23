@@ -34,6 +34,12 @@ package. GPT-OSS validation used CANN 9.2.0 with PyTorch 2.10.0, `torch_npu`
 [GPT-OSS NPU guide](../docs/guides/gpt-oss-npu.md)). The Llama-3.2 path instead
 uses the CANN 9.2.0 / PyTorch 2.14 stack from `install_ascend_env.sh`.
 
+| Model / recipe | Installer | Validated stack |
+| --- | --- | --- |
+| Llama-3.2-1B-Instruct | `tokenspeed-kernel-npu/scripts/install_ascend_env.sh` | CANN 9.2.0 / PyTorch 2.14 / `torch_npu` 2.14 |
+| GPT-OSS-20B | `test/ci_system/install_triton_ascend.sh` with `TOKENSPEED_TRITON_ASCEND_VERSION=3.2.2` | CANN 9.2.0 / PyTorch 2.10 / `torch_npu` 2.10 |
+| Legacy NPU recipes (for example Qwen3-0.6B and LongCat) | `test/ci_system/install_triton_ascend.sh` | CANN 9.0.0 / PyTorch 2.9 / `torch_npu` 2.9 |
+
 For the optional Ascend Memory Saver package, PTA requirements and startup
 instructions, see the [serving guide](../docs/serving/ascend-memory-saver.md).
 
@@ -105,7 +111,9 @@ sizes and preserves empty-shard masks during Graph replay.
 Run the operator correctness suite on a visible NPU with:
 
 ```bash
-source /usr/local/Ascend/cann-9.0.0/set_env.sh
+# Select the set_env.sh for the installed stack; the legacy CANN 9.0 stack
+# uses /usr/local/Ascend/cann-9.0.0/set_env.sh.
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
 PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}" \
     pytest -q tokenspeed-kernel-npu/test
 ```

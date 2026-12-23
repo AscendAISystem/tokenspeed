@@ -41,9 +41,11 @@ and the parameter reference in
 - The pinned lock already installs `torch-npu-memory-saver==0.1.6`. For
   `--enable-memory-saver`, export the five memory-saver environment variables
   listed under
-  [Configure the environment](#configure-the-environment). Deployment
-  prerequisites (PTA backports, protocol 3, policies) are in
-  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
+  [Configure the environment](#configure-the-environment). This guide's CANN
+  9.2 / PyTorch 2.14 stack already contains the PTA backports listed in
+  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md); those
+  backports apply only to the older CANN 9.0 / PyTorch 2.9 stack, so this stack
+  needs only protocol 3, the policies, and the five environment variables.
 - For two-card TP2: two NPUs exposed through `ASCEND_RT_VISIBLE_DEVICES` and
   either a resolvable local hostname (`getent hosts $(hostname)` succeeds) or
   an explicit `--dist-init-addr`. For DP2, two visible NPUs and an explicit
@@ -53,7 +55,8 @@ and the parameter reference in
 The dense Llama model implementation covers the canonical Llama-2 / Llama-3 /
 Llama-3.1 / Llama-3.2 family whose config declares `LlamaForCausalLM`. Only
 the Llama-3.2-1B-Instruct weights are validated on this path; other model
-sizes are unverified.
+sizes (including Llama-3.2 3B/11B/Vision) and non-A2 Ascend generations are
+unverified.
 
 ## Install the Ascend dependencies
 
@@ -70,7 +73,8 @@ of 64 KiB. From the repository root:
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
 ulimit -l unlimited
-rm -rf /tmp/tokenspeed-ascend-venv
+export TOKENSPEED_VENV_DIR="${TOKENSPEED_VENV_DIR:-/tmp/tokenspeed-ascend-venv}"
+rm -rf "$TOKENSPEED_VENV_DIR"
 # Optional for offline installs:
 # export TOKENSPEED_WHEELHOUSE=/path/to/wheels
 tokenspeed-kernel-npu/scripts/install_ascend_env.sh
@@ -204,9 +208,13 @@ export ASCEND_LAUNCH_BLOCKING=0
 ```
 
 Keep backend autoload enabled and leave `PYTORCH_NO_NPU_MEMORY_CACHING` unset
-or `0`. The Memory Saver deployment prerequisites and policies (matching PTA
-backports, protocol 3, wake order) are documented in
-[Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
+or `0`. The Memory Saver deployment prerequisites and policies (protocol 3,
+wake order) are documented in
+[Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md). The PTA
+backports listed there apply only to the older CANN 9.0 / PyTorch 2.9 stack;
+this CANN 9.2 / PyTorch 2.14 stack already includes those changes, so only
+protocol 3, the policies, and the five environment variables above are
+required.
 
 Before starting the server, raise the locked-memory limit again in the serving
 shell (the setting is per shell):
@@ -287,7 +295,7 @@ Two-card TP2 launches need hostname resolution or an explicit
 ### Memory saver
 
 Memory saver is opt-in and requires an explicit weight policy. The validated
-single-card configuration (V18) adds:
+single-card Memory Saver configuration adds:
 
 ```bash
 ulimit -l unlimited
@@ -420,24 +428,28 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   }'
 ```
 
-## Validated matrix
+## Validated scope
 
-- Single NPU: eager serving (V1), decode ACL Graph capture/replay (V2),
-  prefix cache, Host L2 KV store, Host L3 store (`memory` backend only), disk
-  tier, chunked prefill (executes; output equivalence with unchunked prefill
-  is unresolved; see Known limitations), mixed batch/overlap, retraction,
-  memory saver (V18;
-  deployment prerequisites in
+- Single NPU: eager serving, decode ACL Graph capture/replay, prefix cache,
+  Host L2 KV store, Host L3 store (`memory` backend only), disk tier, chunked
+  prefill (executes; output equivalence with unchunked prefill is unresolved;
+  see Known limitations), mixed batch/overlap, retraction (triggered with
+  `--debug-force-retraction-interval`; see Known limitations), memory saver
+  (deployment prerequisites in
   [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md)), grammar
   (`json_schema` only), observability, and long context (8K config validation
   only: `--max-model-len 8192 --max-total-tokens 32768
   --chunked-prefill-size 1024` with a ~2K-token prompt; the model's native
-  128K/131072 context is unvalidated).
+  128K/131072 context is unvalidated). Host L2 KV store, Host L3 (`memory`
+  backend only), and disk tier validation covered only configuration
+  acceptance, writeback/persistence, and consistent responses for
+  identical-prefix requests; isolated readback after eviction or restart was
+  not verified (see Known limitations).
 - Two NPUs: TP2 (`--tensor-parallel-size 2 --dense-tp-size 2
   --lm-head-tp-size 2`) and DP2 attention data parallelism
   (`--data-parallel-size 2 --attn-tp-size 1` with explicit
   `--dist-init-addr`). Larger parallel sizes are unverified.
-- Sampling (F23): greedy and `ascend_full` probability sampling. `ascend_full`
+- Sampling: greedy and `ascend_full` probability sampling. `ascend_full`
   non-greedy sampling was exercised only through the portable Torch fallback
   (parameter filtering for temperature/top-k/top-p/min-p, seed reproducibility,
   and seed-dependent outputs); the native `flash_ops` path is untested. The
@@ -452,11 +464,11 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   validation covers only regular distributions without ties. The default
   command above uses greedy.
 - Config/library gates (configuration parsing and fail-closed checks only, not
-  functional availability): Shared L2 config contract (V8), full-vocabulary
-  binary top-k (V21; F33 fails closed on Llama-3.2-1B because vocab size 128256
-  is not divisible by the blockwise width 32768), and `--numerics rl-bitwise`
-  (V23; F36 fails closed on Llama-3.2). None of these gates claims feature
-  support on this path.
+  functional availability): Shared L2 config contract, full-vocabulary binary
+  top-k (fails closed on Llama-3.2-1B because vocab size 128256 is not
+  divisible by the blockwise width 32768), and `--numerics rl-bitwise` (fails
+  closed on Llama-3.2). None of these gates claims feature support on this
+  path.
 - Not supported/validated: pipeline parallelism, Shared L2 data path (gate
   check only), peer prefix, PD/EPD disaggregation, weight/KV-cache
   quantization, prefill ACL Graph, online weight update execution (see below),
@@ -500,47 +512,55 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   `tokenspeed-mooncake` transport engine; the validated lock does not include a
   `tokenspeed-mooncake` build and these paths are not supported or validated in
   the current environment.
-- Asynchronous L3 storage (F14) is validated only with the in-process `memory`
-  backend. The Mooncake L3 backend is not installed and is unsupported on this
-  path.
-- Chunked prefill (F17) executes and completes requests, but output
+- Host L2 KV store, Host L3 (`memory` backend only), and disk tier validation
+  covered only configuration acceptance, writeback/persistence, and consistent
+  responses for identical-prefix requests; isolated readback after eviction or
+  restart was not verified, so these results do not establish cache-tier
+  readback. Asynchronous L3 storage is validated only with the in-process
+  `memory` backend; the Mooncake L3 backend is not installed and is unsupported
+  on this path.
+- Retraction was exercised with `--debug-force-retraction-interval` to force
+  triggering rather than naturally through capacity limits.
+- Chunked prefill executes and completes requests, but output
   equivalence is not met in the extended 2079-token check: chunked-prefill-size
   1024 vs 4096 diverges at output token 11 (pre-divergence max abs logprob
   diff 0.103). Repeated chunked requests are deterministic; repeated unchunked
   requests keep the same output tokens but logprobs differ by max 0.069.
-- ACL Graph capture (F20) is validated for decode only; prefill ACL Graph
+- ACL Graph capture is validated for decode only; prefill ACL Graph
   capture/replay is unvalidated and the guide keeps `--disable-prefill-graph`.
-- The NPU data path for a Shared L2 pool is not implemented or validated. V8
-  only checks the `--shared-l2-config` configuration contract and conflict
-  rejection; do not assume Shared L2 pool support on this path.
-- Full-vocabulary binary top-k (`--full-vocab-top-k`, F33) and `--numerics
-  rl-bitwise` (F36) are config/library gate checks only (V21/V23). On
-  Llama-3.2-1B-Instruct both fail closed: vocab size 128256 is not divisible by
-  the blockwise logprob block width (32768), and Llama-3.2 is not in the
-  verified `rl-bitwise` model list. Neither check demonstrates functional
-  availability on this model.
+- The NPU data path for a Shared L2 pool is not implemented or validated. Only
+  the `--shared-l2-config` configuration contract and conflict rejection are
+  checked; do not assume Shared L2 pool support on this path.
+- Full-vocabulary binary top-k (`--full-vocab-top-k`) and `--numerics
+  rl-bitwise` are config/library gate checks only. On Llama-3.2-1B-Instruct
+  both fail closed: vocab size 128256 is not divisible by the blockwise logprob
+  block width (32768), and Llama-3.2 is not in the verified `rl-bitwise` model
+  list. Neither check demonstrates functional availability on this model.
 - Online weight update (`--model-update-config` / `--model-update-sdk-module` /
-  `--model-update-engine-type` / `--model-update-draft-weights`, F26): only
-  the configuration contract and lazy SDK import are validated (V19); an
+  `--model-update-engine-type` / `--model-update-draft-weights`): only
+  the configuration contract and lazy SDK import are validated; an
   actual `update_weights_from_mooncake` requires an external Model Updater SDK
   and Mooncake weight store, which is not exercised here.
-- Reasoning/tool-call parsing (F29): the default command's
+- Reasoning/tool-call parsing: the default command's
   `--reasoning-parser passthrough` argument is accepted; `--tool-call-parser`
   is not validated on this path.
-- Grammar-constrained decoding (F30) is validated only with `json_schema`;
+- Grammar-constrained decoding is validated only with `json_schema`;
   `regex`, `ebnf`, and `structural_tag` are unvalidated.
-- Long context (F37) is validated only at the 8K configuration level
+- Long context is validated only at the 8K configuration level
   (`--max-model-len 8192`, ~2K-token prompt); the model's native 128K/131072
   context is unvalidated. A 499-token prompt passed the HF reference check
   (max logprob diff 0.0103); the 2079-token chunked/unchunked divergence and
   repeat-request logprob non-determinism are listed above.
 - Memory saver deployment prerequisites (`torch-npu-memory-saver==0.1.6`, the
-  five environment variables, PTA backports and policies) are documented in
-  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md).
+  five environment variables, protocol 3, and policies) are documented in
+  [Ascend ACL Graph Memory Saver](../serving/ascend-memory-saver.md). The PTA
+  backports listed there apply only to the older CANN 9.0 / PyTorch 2.9 stack;
+  this CANN 9.2 / PyTorch 2.14 stack already includes those changes, so only
+  protocol 3, the policies, and the five environment variables are required.
 - Pipeline parallelism (`--pipeline-parallel-size > 1`) is not supported or
   validated on NPU for this runbook. The runtime only enables pipeline
   parallelism for the `prefill` role, which requires PD/Mooncake.
-- Probability sampling (F23): `ascend_full` non-greedy sampling is validated
+- Probability sampling: `ascend_full` non-greedy sampling is validated
   only through the portable Torch fallback (graph-safe, slower); the native
   `flash_ops` path is untested, and the fallback runs automatically whenever
   `flash_ops` is missing (a warning is logged; there is no switch to disable
@@ -553,13 +573,15 @@ curl http://127.0.0.1:31889/v1/chat/completions \
   default command uses greedy decoding (`--sampling-backend greedy`).
 - Dense TP independent parallelism (`--dense-tp-size` different from
   `--attn-tp-size`) is unverified; the validated TP2 run uses attention TP,
-  dense TP, and LM-head TP all at 2 (V3).
+  dense TP, and LM-head TP all at 2.
 - Observability validation covers `/metrics`, request statistics, and the
   profiler module only; OTLP traces and `--kv-events-config` are not validated.
-- Overlap scheduling is covered on the default path; the disabled path
-  (`--disable-overlap-schedule`) is not separately validated.
+- Overlap scheduling covers the default configuration value and normal serving
+  output; behavior with `--disable-overlap-schedule` was not separately
+  compared.
 - Only Llama-3.2-1B-Instruct on Ascend 910B3 / A2 is validated; other model
-  sizes and Ascend generations are unverified. Performance is only observed
+  sizes (including Llama-3.2 3B/11B/Vision) and non-A2 generations are
+  unverified. Performance is only observed
   descriptively (no benchmark), and accuracy is partially validated (basic
   2-prompt smoke passed; extended 25/35 passed with 10 over-threshold items and
   no GPU baseline).
