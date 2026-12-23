@@ -41,9 +41,7 @@ def _is_a2_npu() -> bool:
 
 _A2_AVAILABLE = _is_a2_npu()
 requires_npu = pytest.mark.skipif(not _NPU_AVAILABLE, reason="requires Ascend NPU")
-requires_a2_npu = pytest.mark.skipif(
-    not _A2_AVAILABLE, reason="requires Ascend A2 NPU"
-)
+requires_a2_npu = pytest.mark.skipif(not _A2_AVAILABLE, reason="requires Ascend A2 NPU")
 
 from tokenspeed.runtime.utils.server_args import ServerArgs
 

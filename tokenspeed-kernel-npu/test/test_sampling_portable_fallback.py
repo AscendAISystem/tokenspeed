@@ -58,9 +58,7 @@ def _reference_topk_topp(
     """CPU reference: softmax logits, then the repository torch operator."""
     from tokenspeed_kernel.numerics.torch.sampling import torch_topk_topp_renorm
 
-    return torch_topk_topp_renorm(
-        torch.softmax(logits.float(), dim=-1), top_ks, top_ps
-    )
+    return torch_topk_topp_renorm(torch.softmax(logits.float(), dim=-1), top_ks, top_ps)
 
 
 @pytest.mark.parametrize(
@@ -103,9 +101,7 @@ def test_topk_topp_boundaries_match_reference(portable_sampling):
     )
     host_ks = torch.tensor([4, 2, 4, 4], dtype=torch.int32)
     exact_cumulative = torch.softmax(host_logits[1], dim=-1)[0].item()
-    host_ps = torch.tensor(
-        [1.0, exact_cumulative, 0.0, -0.5], dtype=torch.float32
-    )
+    host_ps = torch.tensor([1.0, exact_cumulative, 0.0, -0.5], dtype=torch.float32)
     expected = _reference_topk_topp(host_logits, host_ks, host_ps)
     actual = portable_sampling.fused_topk_topp_renorm(
         host_logits.npu(), host_ks.npu(), host_ps.npu()
@@ -140,9 +136,7 @@ def test_portable_min_p_renorm_zeroes_below_threshold(portable_sampling):
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
     threshold = host_min_p.view(-1, 1) * host_probs.max(dim=-1, keepdim=True).values
     assert torch.count_nonzero(actual[host_probs < threshold]).item() == 0
-    torch.testing.assert_close(
-        actual.sum(dim=-1), torch.ones(2), atol=1e-6, rtol=0
-    )
+    torch.testing.assert_close(actual.sum(dim=-1), torch.ones(2), atol=1e-6, rtol=0)
     assert actual[0, 0] > 0
     assert actual[1, 3] > 0
 
@@ -172,9 +166,7 @@ def test_portable_sample_from_probs_matches_cpu(portable_sampling):
         ],
         dtype=torch.float32,
     )
-    host_coins = torch.tensor(
-        [0.05, 0.55, 0.99, 0.75, 0.5, 0.8], dtype=torch.float32
-    )
+    host_coins = torch.tensor([0.05, 0.55, 0.99, 0.75, 0.5, 0.8], dtype=torch.float32)
     assert (host_probs.sum(dim=-1) != 1).any()
     rows, vocab = host_probs.shape
     workspace = portable_sampling.SamplingWorkspace.create(rows, vocab, "npu")
@@ -182,9 +174,7 @@ def test_portable_sample_from_probs_matches_cpu(portable_sampling):
     probs = host_probs.npu()
     coins = host_coins.npu()
 
-    result = portable_sampling.sample_from_probs(
-        probs, coins, workspace, out=out
-    )
+    result = portable_sampling.sample_from_probs(probs, coins, workspace, out=out)
     assert result.data_ptr() == out.data_ptr()
     expected = _reference_sample_from_probs(host_probs, host_coins)
     torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
@@ -342,9 +332,7 @@ def test_portable_chain_target_only_preserves_unused_tail(portable_sampling):
     host_target_probs[1, 2] = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
     target_probs = host_target_probs.npu()
 
-    uniform_samples = torch.full(
-        (bs, width), 0.5, dtype=torch.float32, device="npu"
-    )
+    uniform_samples = torch.full((bs, width), 0.5, dtype=torch.float32, device="npu")
     final_coins = torch.full((bs,), 0.5, dtype=torch.float32, device="npu")
     sentinels = torch.tensor(
         [90, 91, 92, 93, 94, 95, 96, 97], dtype=torch.int32, device="npu"
@@ -386,9 +374,7 @@ def test_portable_topk_topp_survives_npu_graph_replay(portable_sampling):
     portable_sampling.fused_topk_topp_renorm(logits, top_ks, top_ps)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        captured = portable_sampling.fused_topk_topp_renorm(
-            logits, top_ks, top_ps
-        )
+        captured = portable_sampling.fused_topk_topp_renorm(logits, top_ks, top_ps)
     graph.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(
@@ -463,9 +449,7 @@ def test_portable_verify_chain_greedy_matches_runtime_torch_reference(
     )
 
     bs = 4
-    target_cpu = (
-        torch.arange(bs * width, dtype=torch.int64).view(bs, width) + 100
-    )
+    target_cpu = torch.arange(bs * width, dtype=torch.int64).view(bs, width) + 100
     candidates_cpu = torch.full((bs, width), -7, dtype=torch.int32)
     if width > 1:
         candidates_cpu[:, 1:] = target_cpu[:, :-1].to(torch.int32)
@@ -586,9 +570,7 @@ def test_native_and_portable_sampling_ops_agree_when_available(monkeypatch):
         ],
         dtype=torch.float32,
     )
-    sample_coins_host = torch.tensor(
-        [0.05, 0.55, 0.99, 0.75, 0.5], dtype=torch.float32
-    )
+    sample_coins_host = torch.tensor([0.05, 0.55, 0.99, 0.75, 0.5], dtype=torch.float32)
     sample_probs = sample_probs_host.to("npu")
     sample_coins = sample_coins_host.to("npu")
     sample_rows, sample_vocab = sample_probs_host.shape
@@ -627,9 +609,7 @@ def test_native_and_portable_sampling_ops_agree_when_available(monkeypatch):
         accept_index = torch.full(
             (greedy_bs, greedy_width), -7, dtype=torch.int32, device="npu"
         )
-        accept_token_num = torch.full(
-            (greedy_bs,), -7, dtype=torch.int32, device="npu"
-        )
+        accept_token_num = torch.full((greedy_bs,), -7, dtype=torch.int32, device="npu")
         sampling.verify_chain_greedy(
             predicts,
             accept_index,
@@ -647,9 +627,7 @@ def test_native_and_portable_sampling_ops_agree_when_available(monkeypatch):
         torch.testing.assert_close(native_tensor, fallback_tensor, atol=0, rtol=0)
 
     target_bs, target_width, target_vocab = 2, 2, 5
-    target_candidates = torch.tensor(
-        [[4, 1], [2, 3]], dtype=torch.int32, device="npu"
-    )
+    target_candidates = torch.tensor([[4, 1], [2, 3]], dtype=torch.int32, device="npu")
     target_probs = torch.zeros(target_bs, target_width, target_vocab, device="npu")
     target_probs[0, 0] = torch.tensor([0.2, 0.8, 0.0, 0.0, 0.0], device="npu")
     target_probs[0, 1] = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0], device="npu")
@@ -665,9 +643,7 @@ def test_native_and_portable_sampling_ops_agree_when_available(monkeypatch):
         accept_index = torch.full(
             (target_bs, target_width), -1, dtype=torch.int32, device="npu"
         )
-        accept_token_num = torch.full(
-            (target_bs,), -1, dtype=torch.int32, device="npu"
-        )
+        accept_token_num = torch.full((target_bs,), -1, dtype=torch.int32, device="npu")
         sampling.chain_speculative_sampling_target_only(
             predicts,
             accept_index,

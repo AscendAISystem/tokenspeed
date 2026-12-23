@@ -48,9 +48,7 @@ def _inputs(weight_shape: tuple[int, int], dtype: torch.dtype, rows: int = 3):
     ],
 )
 @pytest.mark.parametrize("weight_shape", [(8, 8), (16, 8)])
-def test_torch_mm_nk_weight_layout_cpu(
-    weight_shape, a_dtype, out_dtype, atol, rtol
-):
+def test_torch_mm_nk_weight_layout_cpu(weight_shape, a_dtype, out_dtype, atol, rtol):
     a, b = _inputs(weight_shape, a_dtype)
     expected = F.linear(a.float(), b.float())
     actual = torch_mm(a, b, None, None, out_dtype)

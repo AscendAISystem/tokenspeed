@@ -91,9 +91,7 @@ class SamplingWorkspace:
         device = torch.device(device)
         if _FLASH_OPS_AVAILABLE:
             return cls(
-                *torch.ops.custom.npu_sampling_workspace(
-                    max_rows, vocab_size, device
-                )
+                *torch.ops.custom.npu_sampling_workspace(max_rows, vocab_size, device)
             )
         # The portable fallbacks keep no scratch state; empty placeholders keep
         # the dataclass shape so callers can hold and pass the workspace.
@@ -127,9 +125,7 @@ def _torch_fused_topk_topp_renorm(
     sorted_logits = logits.gather(-1, order)
     positions = torch.arange(vocab, device=logits.device).unsqueeze(0)
     topk_mask = positions < ks.unsqueeze(1)
-    kept = torch.softmax(
-        sorted_logits.masked_fill(~topk_mask, float("-inf")), dim=-1
-    )
+    kept = torch.softmax(sorted_logits.masked_fill(~topk_mask, float("-inf")), dim=-1)
     top_p = top_ps.to(torch.float32).unsqueeze(1)
     # Match torch_topk_topp_renorm: p >= 1 disables the top-p cutoff and
     # 0 <= p < 1 keeps the smallest prefix whose cumulative mass reaches p.
@@ -149,13 +145,11 @@ def _torch_fused_topk_topp_renorm(
     return out
 
 
-def _torch_min_p_renorm_prob(
-    probs: torch.Tensor, min_p: torch.Tensor
-) -> torch.Tensor:
+def _torch_min_p_renorm_prob(probs: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
     """Zero probabilities below ``min_p * row_max`` and renormalize."""
-    threshold = min_p.to(probs.dtype).view(-1, 1) * probs.max(
-        dim=-1, keepdim=True
-    ).values
+    threshold = (
+        min_p.to(probs.dtype).view(-1, 1) * probs.max(dim=-1, keepdim=True).values
+    )
     out = torch.where(probs >= threshold, probs, torch.zeros_like(probs))
     return out / out.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)
 
@@ -286,13 +280,14 @@ def _torch_chain_speculative_sampling_target_only(
             num_accepted + 1,
             torch.zeros_like(num_accepted),
         ).to(torch.long)
-        rejected_ids = candidates.gather(1, rejected_col.unsqueeze(1)).squeeze(
-            1
-        ).to(torch.long).clamp(0, vocab - 1)
-        reject_mask = torch.zeros_like(final_probs, dtype=torch.bool)
-        reject_mask.scatter_(
-            1, rejected_ids.unsqueeze(1), has_rejection.unsqueeze(1)
+        rejected_ids = (
+            candidates.gather(1, rejected_col.unsqueeze(1))
+            .squeeze(1)
+            .to(torch.long)
+            .clamp(0, vocab - 1)
         )
+        reject_mask = torch.zeros_like(final_probs, dtype=torch.bool)
+        reject_mask.scatter_(1, rejected_ids.unsqueeze(1), has_rejection.unsqueeze(1))
         final_probs = final_probs.masked_fill(reject_mask, 0.0)
 
     final_coins = uniform_samples_for_final_sampling.float()
@@ -325,13 +320,9 @@ def _torch_chain_speculative_sampling_target_only(
         draft_mask[:, : width - 1] = active
     num_accepted_long = num_accepted.to(torch.long)
     final_slots = base + num_accepted_long
-    out_flat = draft_slots.reshape(-1).scatter(
-        0, final_slots, sampled.to(torch.int32)
-    )
+    out_flat = draft_slots.reshape(-1).scatter(0, final_slots, sampled.to(torch.int32))
     columns = torch.arange(width, device=device, dtype=torch.long).unsqueeze(0)
-    write_mask = draft_mask | (
-        columns == num_accepted_long.unsqueeze(1)
-    )
+    write_mask = draft_mask | (columns == num_accepted_long.unsqueeze(1))
     existing = predicts_flat[: bs * width]
     existing.copy_(torch.where(write_mask.reshape(-1), out_flat, existing))
 

@@ -1141,12 +1141,12 @@ packages, and raise the locked-memory limit:
 
 ```bash
 export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+ulimit -l unlimited
 rm -rf /tmp/tokenspeed-ascend-venv
 tokenspeed-kernel-npu/scripts/install_ascend_env.sh
 source /usr/local/Ascend/cann-9.2.0/set_env.sh
 export ASCEND_RT_VISIBLE_DEVICES=0
 export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
-ulimit -l unlimited
 
 /tmp/tokenspeed-ascend-venv/bin/python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
   --served-model-name llama-3.2 \
