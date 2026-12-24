@@ -45,6 +45,7 @@ export default defineConfig({
         text: "Ascend NPU",
         items: [
           { text: "GPT-OSS-20B", link: "/guides/gpt-oss-npu" },
+          { text: "Llama-3.2", link: "/guides/llama32-npu" },
           { text: "LongCat-Flash-Lite", link: "/guides/longcat-npu" },
           { text: "Operator CI", link: "/npu-operator-ci" }
         ]

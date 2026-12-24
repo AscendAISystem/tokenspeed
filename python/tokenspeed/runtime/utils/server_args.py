@@ -3817,6 +3817,11 @@ class ServerArgs:
             # programmatic-dependent-launch feature, not tested on NPU).
             if not self.disable_pdl:
                 raise ValueError("NPU execution requires --disable-pdl")
+            from tokenspeed.runtime.utils.ascend_server_args import (
+                validate_ascend_server_args,
+            )
+
+            validate_ascend_server_args(self)
 
         self.validate_petit_moe_options()
         self.validate_rank_emulation()

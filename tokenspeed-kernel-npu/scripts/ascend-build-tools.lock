@@ -1,0 +1,12 @@
+# Build tools not hash-pinned in ascend-requirements.lock. The installer
+# installs these six entries from this lock with
+# --require-hashes --no-deps --only-binary=:all: in both online and offline
+# modes. The other four build tools (packaging==26.4, ninja==1.13.2,
+# pybind11==3.1.0, tokenspeed-spdlog==1.17.0) are hash-pinned in
+# ascend-requirements.lock; all ten build tools are therefore hash-verified.
+setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2
+wheel==0.48.0 --hash=sha256:3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab
+cmake==4.4.4 --hash=sha256:b3029f586853e01ddf2824c1ff124a1c5284f8ae897994758e9c4eeb45903b58
+nanobind==3.1.0 --hash=sha256:96984dbe8154ffb86e653b1b60aaeed6985c710c5e75ad0279eb87943c66292d
+scikit-build-core==1.2.0 --hash=sha256:f9f39809abdf23995bd146995da80372d5304ab74cda4adce2b5ef2d19d114a5
+pathspec==1.1.1 --hash=sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189

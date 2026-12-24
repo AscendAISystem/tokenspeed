@@ -29,6 +29,11 @@ def apply_rope(
     """
     if not positions.numel():
         return
+    # torch_npu.npu_mrope requires int64 positions while the torch and
+    # triton backends accept any integer positions (they cast to long), so
+    # normalize here instead of failing on an int32 caller.
+    if positions.dtype != torch.int64:
+        positions = positions.to(torch.int64)
     key_only = not q.numel()
     q_shape, k_shape = q.shape, k.shape
     # npu_mrope requires 2D inputs; flatten per-head slices of a 3D prologue
@@ -37,9 +42,7 @@ def apply_rope(
     k_in = k.reshape(k_shape[0], -1) if k.dim() > 2 else k
     # aclnnRopeWithSinCosCache requires a nonempty query even for K-only RoPE.
     native_q = k_in.new_zeros(k_in.shape) if key_only else q_in
-    # npu_mrope positions must be int64 (AclNN rejects DT_INT32); decode may
-    # hand over int32 positions (e.g. the MTP verify path).
-    native_positions = positions.to(torch.int64)
+    native_positions = positions
     cache = cos_sin_cache
     if cache.dtype != native_q.dtype:
         # Select live rows before casting: long-context tables can be hundreds

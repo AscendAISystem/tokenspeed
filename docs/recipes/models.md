@@ -1360,6 +1360,209 @@ python -m tokenspeed.cli serve /home/model_weights/Qwen3.5-0.8B \
   --host 0.0.0.0 \
   --port 18240
 ```
+## Llama 3.2
+
+### Llama-3.2 on Ascend NPU
+
+The Ascend path supports Llama-3.2-1B-Instruct on 910B3 (A2) NPUs (A2 is the
+only validated generation): single-card eager and decode ACL Graph serving,
+plus 2-card TP2 and DP2. The dense Llama implementation covers the canonical
+Llama-2 / Llama-3 / Llama-3.1 / Llama-3.2 family declared as
+`LlamaForCausalLM`; only the Llama-3.2-1B-Instruct checkpoint is validated, and
+other model sizes (including Llama-3.2 3B/11B/Vision) are unverified.
+
+The validated environment is Linux aarch64, Ascend 910B3 / A2, CANN 9.2.0,
+Python 3.12 (validated 3.12.15), PyTorch 2.14.0+cpu with matching `torch_npu`
+2.14.0, Transformers 5.12.0, Triton 3.5.0 (`pip` metadata; Triton-Ascend 3.2.1
+is installed last and overlays the runtime files, so `triton.__version__`
+reports `3.2.0`), and Triton-Ascend 3.2.1. From the repository root, install the
+Ascend dependencies with the clean-venv installer, source CANN, expose the
+source packages, and raise the locked-memory limit:
+
+```bash
+export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.2.0
+ulimit -l unlimited
+rm -rf /tmp/tokenspeed-ascend-venv
+tokenspeed-kernel-npu/scripts/install_ascend_env.sh
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+export ASCEND_RT_VISIBLE_DEVICES=0
+export PYTHONPATH="${PWD}/python:${PWD}/tokenspeed-kernel/python:${PWD}/tokenspeed-kernel-npu/python:${PYTHONPATH:-}"
+
+/tmp/tokenspeed-ascend-venv/bin/python -m tokenspeed.cli serve <path-to>/Llama-3.2-1B-Instruct \
+  --served-model-name llama-3.2 \
+  --device npu \
+  --dtype bfloat16 \
+  --kv-cache-dtype auto \
+  --attention-backend mha \
+  --sampling-backend greedy \
+  --tensor-parallel-size 1 \
+  --enforce-eager \
+  --disable-pdl \
+  --disable-prefill-graph \
+  --disable-autotune \
+  --max-model-len 4096 \
+  --max-num-seqs 4 \
+  --max-total-tokens 16384 \
+  --chunked-prefill-size 4096 \
+  --load-format auto \
+  --enable-output-logprobs \
+  --reasoning-parser passthrough \
+  --host 0.0.0.0 \
+  --port 31889
+```
+
+`ulimit -l unlimited` is required: containers default to 64 KiB of locked
+memory, and Ascend pinned host buffers fail with
+`aclrtMallocHostWithCfg 207001 / EL0018 Resource_Error_Insufficient_Host_Memory`.
+`--disable-pdl` is also required for `--device npu`; without it startup fails
+with `NPU execution requires --disable-pdl`. The command runs eagerly
+(`--enforce-eager`); decode ACL Graph capture/replay is also validated without
+`--enforce-eager` using `--max-cudagraph-capture-size 4
+--cudagraph-capture-sizes 1 2 4` (keep `--disable-prefill-graph`). Prefill
+graphs and performance/warmup are not validated. For single-card local tests,
+replace `--host 0.0.0.0` with `--host 127.0.0.1`. Two-card TP2
+(`--tensor-parallel-size 2 --dense-tp-size 2 --lm-head-tp-size 2`) requires two
+visible NPUs and either a resolvable local hostname (`getent hosts $(hostname)`)
+or an explicit `--dist-init-addr`; if hostname resolution fails, add a minimal
+hosts entry or pass `--dist-init-addr`. DP2 (`--data-parallel-size 2
+--attn-tp-size 1 --dist-init-addr 127.0.0.1:29500`) requires two visible NPUs
+and always requires an explicit `--dist-init-addr`. See the
+[guide](../guides/llama32-npu.md) for the full two-card commands and port-slot
+notes.
+
+The installer creates a clean venv, installs the hash-pinned lock
+(`tokenspeed-kernel-npu/scripts/ascend-requirements.lock`, with `pytest==8.3.2`
+and without `torchvision`; every entry carries a `--hash=sha256` checked with
+`--require-hashes`, and it omits `nvidia-cuda-runtime`, `tokenspeed-mooncake`,
+and `py-spy`). Its build-tool set is also hash-pinned: six build tools
+(`setuptools==84.2.1`, `wheel==0.48.0`, `cmake==4.4.4`, `nanobind==3.1.0`,
+`scikit-build-core==1.2.0`, `pathspec==1.1.1`) are listed with `--hash=sha256`
+in `tokenspeed-kernel-npu/scripts/ascend-build-tools.lock` and installed with
+`--require-hashes --no-deps --only-binary=:all:`, while the other four
+(`packaging==26.4`, `ninja==1.13.2`, `pybind11==3.1.0`,
+`tokenspeed-spdlog==1.17.0`) are hash-pinned in `ascend-requirements.lock`; all
+ten build tools are hash-verified. The installer uses the same pinned build
+tools in online and `TOKENSPEED_WHEELHOUSE` offline modes, and removes a freshly
+created venv if installation fails. It generates the
+C++20 compiler wrapper `$TOKENSPEED_VENV_DIR/bin/g++-cxx20` (handling both
+`-std=c++17` and `-std=gnu++17`), rebuilds `tokenspeed-engine` and
+`tokenspeed-scheduler` from source, verifies every pinned version in both lock
+files via `importlib.metadata`, and checks the imports, native artifacts,
+`tokenspeed.cli env`, and `test/ci_system/verify_triton_ascend.py` before
+exiting. Prefix Triton JIT compilation or
+`test/ci_system/verify_triton_ascend.py` with
+`CC="$TOKENSPEED_VENV_DIR/bin/g++-cxx20"` inline; do not export `CC` during
+installation or while building `tokenspeed-engine` / `tokenspeed-scheduler`,
+because their C sources must compile with the default compiler (the g++ wrapper
+breaks C compilation). Pip uses `TOKENSPEED_PIP_INDEX_URL` by default
+(`https://mirrors.aliyun.com/pypi/simple`, overridable via the environment) as
+`--index-url` and exports it as `PIP_INDEX_URL`, plus `TOKENSPEED_ASCEND_PYPI`
+and `TOKENSPEED_PYTORCH_CPU_INDEX_URL` (default
+`https://download.pytorch.org/whl/cpu`) as `--extra-index-url` and
+`PIP_EXTRA_INDEX_URL` so nested pip steps inherit the mirror;
+`TOKENSPEED_WHEELHOUSE` optionally supplies `--find-links` for offline pip
+installs (a fully offline build still needs cached cargo crates and the pinned
+xgrammar source, or `FETCHCONTENT_SOURCE_DIR_XGRAMMAR`). `CARGO_BUILD_JOBS`
+(default `8`) bounds Rust build parallelism. Delete any previous
+`TOKENSPEED_VENV_DIR` first. Reuse that venv's
+Python for serving. Do not substitute the PyPI `tokenspeed-engine` wheel: it
+lacks `SharedL2Config`, which the current runtime imports. See the
+[guide](../guides/llama32-npu.md#install-the-ascend-dependencies) for
+installation details.
+
+Memory Saver (`--enable-memory-saver`, with an explicit
+`--weight-memory-policy`; the validated single-card Memory Saver configuration
+uses `--weight-memory-policy cpu_backup --acl-graph-memory-policy discard
+--enable-rl`) uses the `torch-npu-memory-saver==0.1.6` pinned by the installer
+lock and requires the environment variables
+`TORCH_DEVICE_BACKEND_AUTOLOAD=1`,
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:False`, `TORCH_HCCL_ZERO_COPY=0`,
+`TASK_QUEUE_ENABLE=1`, and `ASCEND_LAUNCH_BLOCKING=0`; see the
+[Ascend ACL Graph Memory Saver guide](../serving/ascend-memory-saver.md) for
+deployment prerequisites and policies. The PTA backports listed there apply
+only to the older CANN 9.0 / PyTorch 2.9 stack; this CANN 9.2 / PyTorch 2.14
+stack already includes those changes, so only protocol 3, the policies, and
+the five environment variables are required.
+
+The validated Llama-3.2 path supports only unquantized BF16 weights
+(`--dtype bfloat16` or `auto`) and a BF16 KV cache (`--kv-cache-dtype auto` or
+`bfloat16`); on Ascend A2, Llama-3.2 startup validation rejects other dtypes,
+quantization formats, and KV-cache precisions. Other NPU models keep their
+existing quantization support (for example GPT-OSS `--quantization mxfp4`).
+`--load-format runai_streamer` is rejected for Llama-3.2 on Ascend A2 by
+startup validation; argparse accepts `auto`, `safetensors`, `pt`,
+`runai_streamer`, `npcache`, `dummy`, and `extensible`, and the Llama-3.2 A2
+startup validation rejects only `runai_streamer`.
+Only `auto` is exercised here; other non-rejected formats are unvalidated on
+NPU. Host L2 KV store, Host L3 (`memory` backend only), and disk tier
+validation covered only configuration acceptance, writeback/persistence, and
+consistent responses for identical-prefix requests; isolated readback after
+eviction or restart was not verified, so these results do not establish
+cache-tier readback. Asynchronous L3 storage is validated only with the
+in-process `memory` backend; the Mooncake backend is not installed or
+supported. Chunked prefill executes, but in the extended 2079-token check
+`--chunked-prefill-size 1024` vs `4096` diverged at output token 11 (pre-divergence
+max abs logprob diff 0.103); repeated chunked requests were deterministic while
+repeated unchunked requests kept the same tokens with logprob max diff 0.069.
+ACL Graph validation covers decode only; prefill ACL Graph is unvalidated.
+Grammar decoding validates only `json_schema`; `regex`, `ebnf`, and
+`structural_tag` are unvalidated. Long context is validated only at the
+8K configuration level (`--max-model-len 8192`, ~2K-token prompt); the model's
+native 128K/131072 context is unvalidated (a 499-token prompt passed the HF
+reference check with max logprob diff 0.0103). Peer prefix
+(`--peer-prefix-*`) and PD/EPD disaggregation (`--disaggregation-mode`) require
+an Ascend-compatible `tokenspeed-mooncake` transport engine; the validated lock
+does not include a `tokenspeed-mooncake` build and these paths are not supported
+or validated in this environment. Shared L2 config contract, full-vocabulary
+binary top-k, and `--numerics rl-bitwise` are config/library gate checks only
+(configuration and fail-closed behavior); full-vocabulary binary top-k and
+`--numerics rl-bitwise` fail closed on Llama-3.2-1B, so they do not claim
+functional availability, and the NPU data path for a Shared L2 pool is not
+implemented or validated. Online weight update (`--model-update-*`) validates
+only the configuration contract and lazy SDK import; reasoning parsing validates
+only the `--reasoning-parser passthrough` argument and tool-call parsing is
+unvalidated. Pipeline parallelism (`--pipeline-parallel-size > 1`) is not
+validated on NPU. Two-card TP2 and DP2 are validated; other parallel sizes are
+unverified, and dense TP independent parallelism (`--dense-tp-size` different
+from `--attn-tp-size`) is unverified because the validated TP2 run uses
+attention TP, dense TP, and LM-head TP all at 2. The default command uses greedy
+sampling. Probability sampling validates `ascend_full` non-greedy sampling
+(parameter filtering, seed reproducibility, and seed-dependent outputs) only
+through the portable Torch fallback. The native `flash_ops` sampling path is
+not supported: it requires the external `flash_ops` package (which provides the
+six `torch.ops.custom` sampling operators), and that package is not included or
+provided in this validated environment; only the portable Torch fallback is
+supported and validated. The fallback runs automatically whenever `flash_ops`
+is missing (no configuration switch): its top-k and top-p truncate by sorted
+position, whereas the repository reference/native semantics keep every token
+tied with the boundary value; for exact cumulative top-p boundaries without
+ties the fallback matches the reference rule (`cumulative-before < top_p`), so
+tied logits are a known difference and cannot be claimed equivalent. Sampling
+validation covers only regular distributions without ties.
+Observability
+validation covers `/metrics`, request statistics, and the profiler module only;
+OTLP traces and `--kv-events-config` are unverified. Overlap scheduling covers
+the default configuration value and normal serving output; behavior with
+`--disable-overlap-schedule` was not separately compared. Only
+Llama-3.2-1B-Instruct on 910B3 / A2 is validated; other model sizes (including
+Llama-3.2 3B/11B/Vision) and non-A2 generations are unverified. Llama-3.2
+startup validation runs only on Ascend A2, and on non-A2 (A3/A5/unknown)
+generations it is skipped with a one-time warning while those generations
+remain unvalidated. Model identification uses the checkpoint basename plus a
+readable local `config.json` with `model_type: llama`, `LlamaForCausalLM`,
+`vocab_size: 128256`, tied word embeddings, and a Llama-3.2 text-model shape
+(`hidden_size`/`num_hidden_layers` 2048/16 or 3072/28); other Llama-2/3/3.1
+checkpoints are not treated as Llama-3.2. Renamed remote model IDs without a
+readable local checkpoint config are a known limitation. Accuracy is partially
+validated: the basic 2-prompt greedy smoke passed (top-1 32/32 and 8/8; max
+logprob diff 0.038 and 0.028), while extended validation passed 25/35 HF BF16
+evaluations (10 over-threshold; greedy 16/23, sampling 9/12; graph 3/3 and DP2
+3/3 matched eager; TP2 3/4 with multiturn max 0.0895 vs HF / 0.1023 vs eager).
+There is no GPU baseline, and performance is only observed descriptively (not a
+benchmark).
+
+See the [Llama-3.2 on Ascend NPU guide](../guides/llama32-npu.md) for the full
+runbook, curl smoke test, and troubleshooting.
 
 ## LongCat-Flash-Lite
 
@@ -2031,9 +2234,12 @@ Known limitations on 910B3:
 - The 910B3 SoC has no native MXFP4 compute. `--quantization mxfp4` loads the
   checkpoint and dequantizes the dense weights to BF16; results are numerically
   equivalent, but throughput is lower than native MXFP4 hardware.
-- Only greedy sampling is validated. `--sampling-backend greedy` always
-  performs argmax, so send `temperature=0`. The `ascend_full` sampling path
-  needs the external `flash_ops` package, which is not installed by default.
+- Only greedy sampling is validated for GPT-OSS. `--sampling-backend greedy`
+  always performs argmax, so send `temperature=0`. `ascend_full` non-greedy
+  sampling uses graph-safe portable Torch fallbacks when the external
+  `flash_ops` package is absent (slower); the native `flash_ops` path is not
+  supported for this recipe (the external flash_ops package is not
+  included/provided); only the portable Torch fallback is validated.
 - Decode ACL Graph capture works. Before each replay the runtime updates the
   FIA KV lengths per captured record, so paged decode stays correct across
   batches.
