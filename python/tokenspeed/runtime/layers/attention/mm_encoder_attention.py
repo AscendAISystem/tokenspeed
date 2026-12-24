@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 _platform = current_platform()
 _is_nvidia = _platform.is_nvidia
 _is_amd = _platform.is_amd
+_is_npu = _platform.is_npu
 
 if _is_nvidia:
     from tokenspeed_kernel.ops.attention.mha.cuda import flash_attn_varlen_func
@@ -291,11 +292,63 @@ def vision_attn_flashinfer_cudnn(
     return output
 
 
+def vision_attn_npu(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor | None,
+    bsz: int,
+    seq_len: int,
+    softmax_scale: float | None = None,
+    max_seqlen: int | None = None,
+    **_: Any,
+) -> torch.Tensor:
+    """Ascend NPU encoder attention via torch_npu.npu_fusion_attention.
+
+    The multimodal encoders are cache-less, non-causal varlen attention
+    (``is_causal=False``), matching the ``flash_attn_varlen_func`` -> TND
+    replacement pattern: ``actual_seq_qlen``/``actual_seq_kvlen`` take the
+    cumulative end offsets (``cu_seqlens[1:]``), and ``sparse_mode=0`` keeps
+    no causal masking. q/k/v arrive as ``[total_tokens, head, head_size]``
+    (TND layout).
+    """
+    import torch_npu
+
+    cu_seqlens, _, max_seqlen = _varlen_metadata(
+        cu_seqlens, bsz, seq_len, device=q.device, max_seqlen=max_seqlen
+    )
+    head_size = q.shape[-1]
+    scale = softmax_scale if softmax_scale is not None else head_size**-0.5
+    seq_offsets = tuple(int(x) for x in cu_seqlens[1:].tolist())
+    output, *_ = torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        q.shape[1],
+        "TND",
+        pse=None,
+        padding_mask=None,
+        atten_mask=None,
+        scale=scale,
+        keep_prob=1.0,
+        pre_tockens=2147483647,
+        next_tockens=2147483647,
+        inner_precise=0,
+        prefix=None,
+        actual_seq_qlen=seq_offsets,
+        actual_seq_kvlen=seq_offsets,
+        sparse_mode=0,
+    )
+    return output
+
+
 _BACKENDS: dict[str, Callable[..., torch.Tensor]] = {
     "triton_attn": vision_attn_triton,
     "fa3": vision_attn_fa3,
     "fa4": vision_attn_fa4,
     "flashinfer_cudnn": vision_attn_flashinfer_cudnn,
+    "npu": vision_attn_npu,
 }
 
 
@@ -309,6 +362,8 @@ def _default_multimodal_encoder_attn_backend() -> str:
         return "triton_attn"
     if _is_amd:
         return "triton_attn"
+    if _is_npu:
+        return "npu"
     raise RuntimeError(
         f"No default multimodal encoder attention backend for platform {_platform}; "
         "set --mm-attention-backend explicitly."
@@ -336,6 +391,11 @@ def _resolve_backend(name: str | None) -> Callable[..., torch.Tensor]:
         raise ValueError(
             f"multimodal encoder attention backend {name!r} is only available "
             "on NVIDIA CUDA"
+        )
+    if name == "npu" and not _is_npu:
+        raise ValueError(
+            f"multimodal encoder attention backend {name!r} is only available "
+            "on Ascend NPU"
         )
     if name == "fa3" and _platform.is_blackwell:
         raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")

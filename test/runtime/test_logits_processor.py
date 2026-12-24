@@ -87,8 +87,22 @@ def test_cpu_tp_logits_do_not_query_an_accelerator_capture(monkeypatch, do_argma
     processor.prepare_communication(head)
     local = hidden @ head.weight.T
     output = processor._get_logits(hidden, head, None, require_full_vocab=False)
-    expected = local if do_argmax else torch.cat((local, local), dim=-1)
+    # The sharded-logits shortcut is NVIDIA-only: on an NVIDIA host do_argmax
+    # keeps the logits TP-sharded, while on NPU/AMD/CPU (non-NVIDIA) every
+    # path gathers the full vocabulary before the local argmax.
+    sharded = do_argmax and logits_processor_module.current_platform().is_nvidia
+    expected = local if sharded else torch.cat((local, local), dim=-1)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    if not sharded:
+        # The regression this guards: an argmax over a TP shard picks a
+        # per-shard maximum and diverges across ranks. The gathered logits'
+        # local argmax must equal the argmax of the full-vocabulary logits.
+        torch.testing.assert_close(
+            processor._argmax(output),
+            expected.argmax(dim=-1),
+            rtol=0,
+            atol=0,
+        )
 
 
 def test_dist_argmax_ineligibility_uses_the_device_collective(monkeypatch, tmp_path):
@@ -1053,7 +1067,11 @@ def test_startup_prepares_shared_head_before_first_forward(monkeypatch, mode, ve
         LogitsMetadata(forward_mode=mode, query_shard=None),
         require_full_vocab=False,
     )
-    expected = torch.cat((local, local), dim=-1) if vetoed else local
+    # The sharded-logits shortcut is NVIDIA-only: on NPU/AMD/CPU do_argmax
+    # gathers the full vocabulary before the local argmax, so even a live
+    # distributed-argmax state (not vetoed) returns the full vocabulary here.
+    sharded = not vetoed and logits_processor_module.current_platform().is_nvidia
+    expected = local if sharded else torch.cat((local, local), dim=-1)
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
 
 
@@ -1959,7 +1977,10 @@ def test_a_shard_refuses_pre_selected_rows_and_a_mismatched_head(monkeypatch):
         )
 
 
-def test_rocm_keeps_the_portable_sharded_argmax(monkeypatch):
+def test_rocm_portable_argmax_gathers_full_vocab(monkeypatch):
+    """A non-NVIDIA portable argmax must gather the vocabulary before the
+    local argmax: an argmax over a TP shard picks a per-shard maximum and
+    diverges across ranks."""
     from transformers import PretrainedConfig
 
     platform = replace(logits_processor_module.current_platform(), vendor="amd")
@@ -1968,12 +1989,16 @@ def test_rocm_keeps_the_portable_sharded_argmax(monkeypatch):
     monkeypatch.setattr(logits_processor_module, "kernel_mm", lambda x, w: x @ w.T)
 
     def forbidden(*args, **kwargs):
-        pytest.fail("portable argmax must keep logits sharded without CUDA state")
+        pytest.fail("the fused CUDA argmax state must not be built on AMD")
 
     monkeypatch.setattr(
         logits_processor_module, "try_create_dist_argmax_state", forbidden
     )
-    monkeypatch.setattr(logits_processor_module, "all_gather_single", forbidden)
+
+    def gather(output, shard, group):
+        output.copy_(torch.cat((shard, shard), dim=0))
+
+    monkeypatch.setattr(logits_processor_module, "all_gather_single", gather)
     processor = LogitsProcessor(
         PretrainedConfig(vocab_size=8),
         tp_rank=0,
@@ -1993,7 +2018,14 @@ def test_rocm_keeps_the_portable_sharded_argmax(monkeypatch):
         LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None),
         require_full_vocab=False,
     )
-    torch.testing.assert_close(actual, hidden @ head.weight.T, rtol=0, atol=0)
+    full_vocab = torch.cat((hidden @ head.weight.T, hidden @ head.weight.T), dim=-1)
+    torch.testing.assert_close(actual, full_vocab, rtol=0, atol=0)
+    torch.testing.assert_close(
+        processor._argmax(actual),
+        full_vocab.argmax(dim=-1),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 512, 513])

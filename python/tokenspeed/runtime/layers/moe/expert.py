@@ -263,6 +263,24 @@ class MoELayer(torch.nn.Module):
             self.quant_config = moe_quant_config
             self._quant_kind = self.quant_config.moe_weight_dtype(self.prefix)
 
+        # M2-R2 (W39) single-card FP8-resident MoE: the checkpoint ships
+        # block-wise FP8 expert weights, one 910B3 cannot hold the 61G BF16
+        # resident bank, and torch_npu has no FP8 arithmetic at all. The loader
+        # keeps the expert FP8 bytes resident as UINT8 (dense projections are
+        # exempted to BF16), and ``ascend_fp8_subset_moe_apply`` software-
+        # dequantizes only the active expert subset each forward step. This
+        # path is mutually exclusive with the M3/W38 CPU-dequant path (used for
+        # multi-card V06, where ``get_quant_config`` degrades to BF16 build).
+        self._npu_fp8_subset_resident = bool(
+            current_platform().is_npu
+            and self._quant_kind in ("fp8", "w8a16_fp8_block")
+            and self.ep_size == 1
+            and self.tp_size == 1
+        )
+        # Declared up front (never attached after construction): the block
+        # shape of the resident FP8 weights, set by the subset preprocessor.
+        self._ascend_fp8_block_shape: tuple[int, int] | None = None
+
         fp8_scale_block_shape = None
         internal_activation_dtype = "input"
         if self._quant_kind in ("fp8", "w8a16_fp8_block"):
@@ -413,8 +431,9 @@ class MoELayer(torch.nn.Module):
         deepep_low_latency_max_num_tokens_per_gpu = None
         if self._spec.use_deepep:
             mapping = global_server_args_dict["mapping"]
-            process_group = pg_manager.get_process_group(
-                "nccl",
+            # R-36/A14: DeepEP only runs over the device backend's groups;
+            # ride _device_backend (nccl / hccl) instead of a hard-coded "nccl".
+            process_group = pg_manager.get_device_process_group(
                 mapping.moe.tp_ep_group,
             )
             deepep_mode = get_deepep_mode().value
@@ -545,8 +564,17 @@ class MoELayer(torch.nn.Module):
             routing_mode = "precomputed_topk"
         elif output_scale != 1.0:
             raise ValueError("MoE output_scale requires an explicit precision policy")
+        # M2-R2 (W39): no Ascend FP8 apply kernel exists in the registry, so a
+        # plan for weight_dtype="fp8" would raise NoKernelFoundError. Plan the BF16
+        # Ascend kernel's geometry (its selection answers every non-FP8 trait, and
+        # a requested fp8_scale_block_shape it does not declare is unconstrained),
+        # then pin the FP8 subset software-dequant apply in its place (scope「注册
+        # 落位」= expert.py 选择点).
+        plan_weight_dtype = (
+            "unquant" if self._npu_fp8_subset_resident else self._quant_kind
+        )
         self.plan = kernel_moe_plan(
-            self._quant_kind,
+            plan_weight_dtype,
             input_dtype=input_dtype,
             activation=self.activation,
             # e.g. "precomputed_topk" when fused kernels cannot reproduce the routing; None = unconstrained.
@@ -586,6 +614,19 @@ class MoELayer(torch.nn.Module):
             combine_order=combine_order,
             fp32_correction_bias=self._fp32_correction_bias,
         )
+        if self._npu_fp8_subset_resident:
+            from tokenspeed_kernel_npu.ops.moe import (
+                ascend_fp8_subset_moe_apply as _fp8_subset_apply,
+            )
+            from tokenspeed_kernel_npu.ops.moe import (
+                ascend_fp8_subset_process_moe_weights as _fp8_subset_process,
+            )
+
+            self.plan["weight_dtype"] = "fp8"
+            self.plan["apply_kernel_name"] = "ascend_fp8_subset_moe_apply"
+            self.plan["apply_kernel"] = _fp8_subset_apply
+            self.plan["weight_preprocessor"] = _fp8_subset_process
+
         self.plan["cutlass_fused_finalize"] = global_server_args_dict[
             "moe_cutlass_fused_finalize"
         ]
@@ -645,14 +686,40 @@ class MoELayer(torch.nn.Module):
                 num_local_experts=partition.count,
             )
 
-        create_layer_weights(
-            self._storage_spec,
-            self,
-            self._quant_kind,
-            self.quant_config,
-            with_bias=with_bias,
-            solution=self.plan["solution"],
-        )
+        if self._npu_fp8_subset_resident:
+            # M2-R2 (W39): torch_npu cannot create an FP8 tensor on device, so
+            # the routed experts keep the FP8 bytes as UINT8 parameters (the
+            # loader streams them verbatim) plus the FP32 block scale_inv; the
+            # subset apply software-dequantizes active experts per step. This
+            # mirrors ``create_layer_weights``'s fp8 branch with UINT8 storage.
+            from tokenspeed.runtime.layers.moe.weights.fp8 import (
+                create_fp8_block_scale_inverses,
+            )
+            from tokenspeed.runtime.layers.moe.weights.unquant import (
+                create_dense_weight_pair,
+            )
+
+            ispp = create_dense_weight_pair(
+                self._storage_spec,
+                self,
+                params_dtype=torch.uint8,
+                with_bias=with_bias,
+            )
+            create_fp8_block_scale_inverses(
+                self._storage_spec,
+                self,
+                intermediate_size_per_partition=ispp,
+                block_shape=tuple(self.quant_config.weight_block_size),
+            )
+        else:
+            create_layer_weights(
+                self._storage_spec,
+                self,
+                self._quant_kind,
+                self.quant_config,
+                with_bias=with_bias,
+                solution=self.plan["solution"],
+            )
         self._weights_processed = False
         self._moe_backend_state: object | None = None
         self._input_buffer_factory: (

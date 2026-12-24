@@ -67,7 +67,6 @@ def resolve_a2a_backend(a2a_backend: str) -> str:
     return a2a_backend
 
 
-
 @dataclass(frozen=True)
 class MoELayerSpec:
     top_k: int

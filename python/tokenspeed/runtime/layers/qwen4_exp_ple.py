@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.ple import (
     ple_page_scatter,
     prepare_ngram_reciprocals,
 )
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import Qwen4ExpTextConfig
@@ -70,6 +71,12 @@ from tokenspeed.runtime.utils import add_prefix, get_colorful_logger
 from tokenspeed.runtime.utils.host_sync import host_to_device
 
 logger = get_colorful_logger(__name__)
+
+# R-43 NPU: the n-gram table stays as a host/device cache and the PLE gather/
+# scatter run as torch composition on Ascend (the kernel layer dispatches the
+# ple_* launchers to their ``torch_npu`` solution). This is the documented
+# performance-degraded path; host cache is preserved.
+_IS_NPU = current_platform().is_npu
 
 _IndexBundle = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 # Uniform-batch index bundles captured into a CUDA graph. During capture the
@@ -320,6 +327,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         tail_out: torch.Tensor | None = None,
         tail_block_rows: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # R-43 NPU: ``ple_ngram_ids`` dispatches to its torch_npu solution on
+        # Ascend, so this flat entry serves both CUDA and NPU.
         return ple_ngram_ids(
             input_ids,
             initial,
@@ -341,6 +350,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
 
     def forward(self, contexts: torch.Tensor) -> torch.Tensor:
+        # R-43 NPU: anchor-only hash via torch composition (host/device table
+        # preserved), identical ids to the flat n-gram kernel.
         ids = self._ngram_ids_torch(contexts.to(torch.long)).contiguous()
         layout = self.lookup.make_layout(None, ids.shape[0])
         return self.lookup.finish(self.lookup.start(ids, layout))
@@ -539,7 +550,10 @@ class Qwen4ExpPLELayer(nn.Module):
     ) -> None:
         """Store one row per page id, skipping null pages."""
 
-        if not field.is_cuda:
+        if field.device.type != "cuda":
+            # R-43 NPU (and CPU): page scatter runs as torch ``index_copy_``
+            # composition (skipping null pages); on NPU this keeps the table
+            # cache layout intact with the torch_npu PLE solution.
             valid = page_ids > 0
             safe_pages = page_ids.to(torch.long).clamp_min(0)
             stored_values = torch.where(
@@ -706,14 +720,17 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         state_len = self.conv_state_len
         if total == 0 and not (
-            values.is_cuda and state_len and windows_out is not None
+            values.device.type == "cuda" and state_len and windows_out is not None
         ):
             return (
                 values,
                 initial.clone(),
                 initial.new_empty((0, *initial.shape[1:])),
             )
-        if values.is_cuda and state_len:
+        if (values.device.type == "cuda" or _IS_NPU) and state_len:
+            # R-43 NPU: the depthwise conv runs the torch_npu solution of
+            # ``ple_conv_sequences`` (torch composition) with the same
+            # carried-state / window layout as CUDA.
             return self._conv_sequences_cuda(
                 values,
                 initial,
@@ -939,7 +956,9 @@ class Qwen4ExpPLELayer(nn.Module):
             load_tracker.wait_for_layer(self.layer_id)
         context_field = pool.arena.field(self.context_field_id)
         conv_field = pool.arena.field(qwen4_exp_ple_conv_field(self.layer_id))
-        if input_ids.is_cuda:
+        if input_ids.device.type == "cuda" or _IS_NPU:
+            # R-43 NPU: page gather runs the torch_npu solution of
+            # ``ple_page_gather_pair`` (torch ``index_select`` composition).
             initial_context, initial_conv = ple_page_gather_pair(
                 context_field,
                 conv_field,
@@ -990,7 +1009,9 @@ class Qwen4ExpPLELayer(nn.Module):
         final_context = context_tail = None
         if plan is None:
             ids = input_ids.new_empty((0, embedding.ngram_heads), dtype=torch.int64)
-        elif plan.flat_ids.is_cuda:
+        elif plan.flat_ids.device.type == "cuda" or _IS_NPU:
+            # R-43 NPU: flat n-gram ids run the torch_npu solution of
+            # ``ple_ngram_ids`` (torch composition), identical hash ids.
             req, col, lengths_t, starts, _, _, _ = plan.index
             ids, _ = embedding._ngram_ids_flat_cuda(
                 plan.flat_ids,
@@ -1142,7 +1163,9 @@ class Qwen4ExpPLELayer(nn.Module):
         scratch_stride = plan.scratch_stride
         kv, _ = self.kv_proj(embeddings)
         key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
-        if key.is_cuda:
+        if key.device.type == "cuda" or _IS_NPU:
+            # R-43 NPU: gating runs the torch_npu solution of
+            # ``ple_gate_norm`` (torch composition, grouped Gemma RMSNorms).
             gated, normalized = self._gate_and_norm_cuda(key, hidden_states, value)
         else:
             gated, normalized = self._gate_and_norm_torch(key, hidden_states, value)
@@ -1157,7 +1180,7 @@ class Qwen4ExpPLELayer(nn.Module):
             windows_block_rows=scratch_stride,
         )
 
-        if verify and not flat_ids.is_cuda:
+        if verify and not flat_ids.device.type == "cuda":
             # The fallback has no fused producers, so it fills the same rollback
             # layout after computing the packed state windows.
             context_scratch[::scratch_stride] = initial_context

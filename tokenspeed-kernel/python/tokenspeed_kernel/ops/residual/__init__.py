@@ -24,7 +24,7 @@ import math
 
 import torch as _torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
-from tokenspeed_kernel.platform import Platform
+from tokenspeed_kernel.platform import Platform, current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -439,6 +439,80 @@ def select_gated_residual_mix_kernel(
     return kernel, traits
 
 
+def _npu_gated_residual_mix(
+    normalized: _torch.Tensor,
+    projection_weight: _torch.Tensor,
+    up_weight: _torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    lowrank: int,
+    *,
+    projection_rows: int,
+    projection_scale: float,
+) -> tuple[_torch.Tensor, _torch.Tensor | None]:
+    """Ascend torch composition of :func:`gated_residual_mix` (R-27).
+
+    Replicates ``triton_hyperconnection_mix`` with torch ops: fused down/inject
+    projection (rows ``[0, lowrank)`` = mix-down, next ``hc_count`` rows =
+    inject), SiLU on the scaled down, the up projection, then the per-branch
+    sigmoid-gated sum over the normalized streams divided by ``hc_count``.
+    """
+    wide = hc_count * hidden_size
+    leading = normalized.shape[:-1]
+    flat = normalized.reshape(-1, wide)
+    rows = int(flat.shape[0])
+    has_inject = projection_rows != lowrank
+    if rows == 0:
+        mixed = normalized.new_empty((*leading, hidden_size))
+        inject = normalized.new_empty((*leading, hc_count)) if has_inject else None
+        return mixed, inject
+    projected = _torch.nn.functional.linear(flat, projection_weight)[
+        :, :projection_rows
+    ]
+    down = projected[:, :lowrank].float() * projection_scale
+    activated = (down * _torch.sigmoid(down)).to(projected.dtype)
+    if has_inject:
+        inject = (
+            (projected[:, lowrank : lowrank + hc_count].float() * projection_scale)
+            .to(projected.dtype)
+            .reshape(*leading, hc_count)
+        )
+    else:
+        inject = None
+    gate = _torch.nn.functional.linear(activated, up_weight)  # [rows, wide]
+    gate = gate.reshape(rows, hc_count, hidden_size)
+    nf = flat.reshape(rows, hc_count, hidden_size)
+    # Sigmoid on the fp32 gate, matching the Triton epilogue (which loads the
+    # bf16 gate to fp32 before the sigmoid).
+    mixed = (_torch.sigmoid(gate.float()) * nf.float()).sum(dim=1) / hc_count
+    return mixed.to(normalized.dtype).reshape(*leading, hidden_size), inject
+
+
+def _npu_gated_residual_combine(
+    block_output: _torch.Tensor,
+    residual: _torch.Tensor,
+    inject_logits: _torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+) -> _torch.Tensor:
+    """Ascend torch composition of :func:`gated_residual_combine` (R-27).
+
+    Replicates ``triton_hyperconnection_combine``: each residual branch is
+    updated by ``block_output * 2 * sigmoid(inject_logits[branch])``.
+    """
+    leading = residual.shape[:-1]
+    rows = block_output.reshape(-1, hidden_size).shape[0]
+    block_flat = block_output.reshape(rows, hidden_size).float()
+    residual_flat = residual.reshape(rows, hc_count * hidden_size).float()
+    inject_flat = inject_logits.reshape(rows, hc_count).float()
+    result = _torch.empty_like(residual_flat)
+    for branch in range(hc_count):
+        col = slice(branch * hidden_size, (branch + 1) * hidden_size)
+        update = block_flat * 2.0 * _torch.sigmoid(inject_flat[:, branch]).unsqueeze(1)
+        result[:, col] = (residual_flat[:, col] + update).to(residual.dtype)
+    return result.reshape(residual.shape)
+
+
 def gated_residual_mix(
     normalized: _torch.Tensor,
     projection_weight: _torch.Tensor,
@@ -533,8 +607,19 @@ def gated_residual_mix(
             raise ValueError(
                 "packed_up_weight must have the up weight shape and contiguous storage"
             )
-    if not flat.is_cuda:
+    if not flat.is_cuda and not current_platform().is_npu:
         raise ValueError("gated_residual_mix requires GPU tensors")
+    if current_platform().is_npu:
+        return _npu_gated_residual_mix(
+            normalized,
+            projection_weight,
+            up_weight,
+            hc_count,
+            hidden_size,
+            lowrank,
+            projection_rows=projection_rows,
+            projection_scale=projection_scale,
+        )
 
     rows = int(flat.shape[0])
     has_inject = projection_rows != lowrank
@@ -638,8 +723,12 @@ def gated_residual_combine(
         raise ValueError("block_output, residual, and inject_logits must share rows")
     _same_tensor_contract(block_flat, residual_flat, "residual")
     _same_tensor_contract(block_flat, inject_flat, "inject_logits")
-    if not block_flat.is_cuda:
+    if not block_flat.is_cuda and not current_platform().is_npu:
         raise ValueError("gated_residual_combine requires GPU tensors")
+    if current_platform().is_npu:
+        return _npu_gated_residual_combine(
+            block_output, residual, inject_logits, hc_count, hidden_size
+        )
     if rows == 0:
         return residual.to(block_output.dtype)
 

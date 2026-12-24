@@ -201,13 +201,26 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.tp_kv_head_num = max(spec.num_kv_heads // spec.attn_tp_size, 1)
         self.qkv_dtype = config.dtype
         self.kv_cache_dtype = config.kv_cache_dtype
-        self.is_mxfp8 = bool(config.kv_cache_mxfp8)
+        # R-42: MXFP8/FP8 KV caches have no Ascend kernel; NPU keeps a bf16
+        # cache. Disabling is_mxfp8 routes decode/extend through bf16 instead
+        # of calling quantize_mxfp8.
+        is_npu = current_platform().is_npu
+        self.is_mxfp8 = bool(config.kv_cache_mxfp8) and not is_npu
         # mxfp8 shares the fp8 storage dtype but uses block scales; keep it off
-        # the per-tensor casts
+        # the per-tensor casts. NPU does not run either FP8 cache variant, so
+        # its plan/cast and cache read use bf16 (the qkv dtype).
         self.is_fp8 = (
             self.kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
             and not self.is_mxfp8
+            and not is_npu
         )
+        if is_npu and self.kv_cache_dtype in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        ):
+            # bf16 fallback: report bf16 so the plan and query dtype stay bf16
+            # (no MXFP8/FP8 cache path runs on NPU).
+            self.kv_cache_dtype = self.qkv_dtype
         self.plan = partial(
             mha_plan,
             dtype=(

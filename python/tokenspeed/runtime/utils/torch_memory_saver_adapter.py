@@ -240,8 +240,9 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
         # PyTorch creates seed/offset storage when the generator is first
         # registered, before graph capture enters its private allocator pool.
         with self.named_region("runtime_states"):
+            device_module = torch.get_device_module()
             graph.register_generator_state(
-                torch.cuda.default_generators[torch.cuda.current_device()]
+                device_module.default_generators[device_module.current_device()]
             )
         # Requires the library's preload hook mode, which configure_subprocess
         # sets up for the scheduler processes.

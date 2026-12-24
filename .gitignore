@@ -202,3 +202,6 @@ Testing/
 AGENTS.local.md
 AGENTS.override.md
 outputs/
+
+# NPU kernel compile metadata (runtime artifact)
+kernel_meta/

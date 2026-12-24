@@ -128,7 +128,7 @@ def get_package_versions(packages: list[str]) -> dict[str, str]:
 def get_cuda_info() -> dict[str, object]:
     """Get CUDA-related information if available."""
     if is_cuda_build():
-        cuda_info = {"CUDA available": torch.cuda.is_available()}
+        cuda_info = {"CUDA available": torch.get_device_module().is_available()}
 
         if cuda_info["CUDA available"]:
             cuda_info.update(_get_gpu_info())
@@ -136,7 +136,7 @@ def get_cuda_info() -> dict[str, object]:
 
         return cuda_info
     elif is_rocm_build():
-        cuda_info = {"ROCM available": torch.cuda.is_available()}
+        cuda_info = {"ROCM available": torch.get_device_module().is_available()}
 
         if cuda_info["ROCM available"]:
             cuda_info.update(_get_gpu_info())
@@ -152,11 +152,12 @@ def get_cuda_info() -> dict[str, object]:
 
 def _get_gpu_info() -> dict[str, str]:
     """Get information about available GPUs."""
+    device_module = torch.get_device_module()
     devices = defaultdict(list)
     capabilities = defaultdict(list)
-    for device_index in range(torch.cuda.device_count()):
-        devices[torch.cuda.get_device_name(device_index)].append(str(device_index))
-        capability = torch.cuda.get_device_capability(device_index)
+    for device_index in range(device_module.device_count()):
+        devices[device_module.get_device_name(device_index)].append(str(device_index))
+        capability = device_module.get_device_capability(device_index)
         capabilities[f"{capability[0]}.{capability[1]}"].append(str(device_index))
 
     gpu_info = {}

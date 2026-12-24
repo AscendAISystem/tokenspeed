@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from tokenspeed_kernel.ops.ple import ple_host_gather
@@ -38,6 +38,11 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.layers.vocab_parallel_embedding import (
         VocabParallelEmbedding,
     )
+
+
+def _device_module():
+    """Accelerator device module (torch.cuda on NVIDIA, torch_npu.npu on NPU)."""
+    return torch.get_device_module()
 
 
 def _all_gather_ids(output, input_ids, group):
@@ -71,8 +76,8 @@ class PendingLookup:
     owner: PLELookup
     embeddings: torch.Tensor
     local_slice: slice
-    execution_stream: torch.cuda.Stream | None
-    completion: torch.cuda.Event | None
+    execution_stream: Any | None
+    completion: Any | None
     references: tuple[torch.Tensor, ...]
     consumed: bool = False
 
@@ -160,7 +165,7 @@ class PLELookup(nn.Module):
             raise ValueError("Unsupported PLE storage dtype")
         if output_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("Unsupported PLE compute dtype")
-        if offload and not torch.cuda.is_available():
+        if offload and not _device_module().is_available():
             raise RuntimeError("PLE host offloading requires CUDA UVA")
         if table_layout not in (
             "global_sharded",
@@ -194,7 +199,7 @@ class PLELookup(nn.Module):
         self.embed_output_dtype = output_dtype
         self.offload_embedding = offload
         self._checkpoint_weight_scale = 1.0
-        self._gather_stream: torch.cuda.Stream | None = None
+        self._gather_stream: Any | None = None
         self._host_cache: PLEHostCache | None = None
         self._pending: PendingLookup | None = None
         with torch.device("meta") if offload else nullcontext():
@@ -221,7 +226,10 @@ class PLELookup(nn.Module):
         elif offload:
             materialize_ngram_table_on_host(self.ngram_embedding)
         self._compute_device = (
-            torch.device("cuda", torch.cuda.current_device())
+            torch.device(
+                _device_module().__name__.rsplit(".", 1)[-1],
+                _device_module().current_device(),
+            )
             if offload
             else self.ngram_embedding.weight.device
         )
@@ -293,7 +301,9 @@ class PLELookup(nn.Module):
         elif ids.device != self.ngram_embedding.weight.device:
             raise ValueError("PLE IDs and device table must be on the same device")
         execution_stream = (
-            torch.cuda.current_stream(ids.device) if ids.is_cuda else None
+            _device_module().current_stream(ids.device)
+            if ids.device.type == "cuda"
+            else None
         )
         gathered_ids, local_slice = self._gather_ids(ids, layout)
         completion = None
@@ -302,12 +312,12 @@ class PLELookup(nn.Module):
             cache = self._host_cache
             use_cache = cache is not None and cache.can_gather(gathered_ids)
             if self._gather_stream is None:
-                self._gather_stream = torch.cuda.Stream(device=ids.device)
+                self._gather_stream = _device_module().Stream(device=ids.device)
             stream = self._gather_stream
             stream.wait_stream(execution_stream)
             gathered_ids.record_stream(stream)
             out.record_stream(stream)
-            with torch.cuda.stream(stream):
+            with _device_module().stream(stream):
                 if use_cache:
                     cache.gather(
                         gathered_ids,
@@ -320,13 +330,13 @@ class PLELookup(nn.Module):
                     )
                 else:
                     self.gather_host(gathered_ids, out)
-                completion = torch.cuda.Event()
+                completion = _device_module().Event()
                 completion.record(stream)
         else:
             out = self.gather_device(gathered_ids)
-            if ids.is_cuda:
-                completion = torch.cuda.Event()
-                completion.record(torch.cuda.current_stream(ids.device))
+            if ids.device.type == "cuda":
+                completion = _device_module().Event()
+                completion.record(_device_module().current_stream(ids.device))
         pending = PendingLookup(
             self, out, local_slice, execution_stream, completion, (ids, gathered_ids)
         )
@@ -339,16 +349,16 @@ class PLELookup(nn.Module):
         if pending.consumed or self._pending is not pending:
             raise RuntimeError("PLE lookup handle has already been consumed")
         if pending.completion is not None:
-            consumer = torch.cuda.current_stream(pending.embeddings.device)
+            consumer = _device_module().current_stream(pending.embeddings.device)
             stream = pending.execution_stream
-            with torch.cuda.stream(stream):
+            with _device_module().stream(stream):
                 stream.wait_event(pending.completion)
                 pending.embeddings.record_stream(stream)
                 for tensor in pending.references:
                     tensor.record_stream(stream)
                 values = self.reduce_lookup(pending.embeddings)[pending.local_slice]
                 if consumer != stream:
-                    ready = torch.cuda.Event()
+                    ready = _device_module().Event()
                     ready.record(stream)
                     consumer.wait_event(ready)
             values.record_stream(consumer)

@@ -27,9 +27,11 @@ import logging
 import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import (
@@ -126,7 +128,9 @@ class _Qwen4ExpRMSNormGated(nn.Module):
     def forward(self, x: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """Normalize each head (``weight``'s width) of ``x``'s rows on its own."""
         head_dim = self.weight.shape[0]
-        if x.is_cuda:
+        if x.device.type == "cuda" or current_platform().is_npu:
+            # R-18 NPU: route through gated_rmsnorm, whose Ascend branch
+            # (npu_rms_norm + sigmoid gate) is the shared torch composition.
             return rmsnorm_fn(
                 x,
                 self.weight,
@@ -278,7 +282,7 @@ class Qwen4ExpLinearDecoderLayer(_Qwen4ExpDecoderMixin, Qwen3_5LinearDecoderLaye
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        alt_stream: torch.cuda.Stream | None = None,
+        alt_stream: Any | None = None,
         *,
         enable_fp8_attn_proj: bool,
     ) -> None:
@@ -353,7 +357,7 @@ class Qwen4ExpAttentionDecoderLayer(
         layer_id: int,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        alt_stream: torch.cuda.Stream | None = None,
+        alt_stream: Any | None = None,
         *,
         enable_fp8_attn_proj: bool,
     ) -> None:
@@ -406,7 +410,7 @@ class Qwen4ExpAttentionDecoderLayer(
         return (
             self.indexer is not None
             and self.qsa_fork.aux_stream is not None
-            and hidden_states.is_cuda
+            and hidden_states.device.type == "cuda"
             and hidden_states.dtype == torch.bfloat16
             and 1 <= ctx.bs <= max_bs
             and hidden_states.shape[0] == ctx.bs * 4
@@ -420,11 +424,11 @@ class Qwen4ExpAttentionDecoderLayer(
         ctx: ForwardContext,
     ) -> torch.Tensor:
         overlap = self._can_overlap_qsa(hidden_states, ctx)
-        capturing = overlap and torch.cuda.is_current_stream_capturing()
+        capturing = overlap and torch.get_device_module().is_current_stream_capturing()
         if overlap:
             # Project on main: GEMM providers can share stream-local workspace.
             raw_q, token_k = self.indexer._project_qk_raw(hidden_states)
-            main_stream = torch.cuda.current_stream()
+            main_stream = torch.get_device_module().current_stream()
         with self.qsa_fork.scope(enable=overlap, overlap=True):
             if overlap:
                 with self.qsa_fork.branch():

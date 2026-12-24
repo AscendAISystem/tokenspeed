@@ -50,8 +50,8 @@ def apply_rope(
         # address the selected table and preserve the original cast rounding.
         cache = cache.index_select(0, positions.reshape(-1)).to(native_q.dtype)
         native_positions = torch.arange(
-            positions.numel(), device=positions.device, dtype=positions.dtype
-        ).reshape_as(positions)
+            positions.numel(), device=positions.device, dtype=torch.int64
+        ).reshape_as(native_positions)
     q_out, k_out = torch_npu.npu_mrope(
         native_positions,
         native_q,

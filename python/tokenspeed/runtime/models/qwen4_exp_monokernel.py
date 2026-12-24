@@ -80,6 +80,7 @@ from tokenspeed_kernel.ops.model.qwen4_exp.monokernel import (
     qwen4_exp_delta_layer_decode,
     qwen4_exp_qsa_layer_decode,
 )
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.execution.context import DraftNarrowing, ForwardContext
 from tokenspeed.runtime.layers.attention.backends.specific.qwen4_exp import (
@@ -349,6 +350,10 @@ def forward_chain(rows: int, ctx: ForwardContext) -> int | None:
     which catches up on the verified rows (a prefix launch over them, then
     the requests' live rows as a decode launch).
     """
+    if current_platform().is_npu:
+        # R-31 NPU: no monokernel; decode is served by the regular
+        # per-operator path (documented performance degrade).
+        return None
     if not (
         ctx.forward_mode.is_decode()
         and 1 <= ctx.bs
@@ -825,6 +830,12 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         ValueError: A layer cannot be packed. The error names every such
             layer with its reasons.
     """
+    if current_platform().is_npu:
+        # R-31 NPU: monokernels are not migrated; leave every layer on the
+        # regular decode path (a no-op, so startup succeeds with
+        # --decode-monokernel and decode falls back to per-operator ops).
+        logger.info("Decode monokernel: not migrated to Ascend; using regular decode")
+        return
     layers = model.layers
     if not any(isinstance(layer, MonokernelLayer) for layer in layers):
         return

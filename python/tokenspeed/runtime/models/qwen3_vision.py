@@ -29,6 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
+from tokenspeed_kernel.platform import current_platform
 from transformers.activations import ACT2FN
 
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
@@ -47,6 +48,8 @@ from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 from tokenspeed.runtime.utils import add_prefix
+
+_is_npu = current_platform().is_npu
 
 
 @lru_cache(maxsize=1024)
@@ -319,9 +322,17 @@ class Qwen3VLMoeVisionModel(nn.Module):
         )
 
         workspace_buffer = None
-        if self.mm_attention_backend == "flashinfer_cudnn":
-            if torch.cuda.is_available():
-                ws_device = torch.device("cuda", torch.cuda.current_device())
+        # cuDNN prefill workspace is an NVIDIA-only graph-capture resource.
+        # The NPU encoder-attention path (npu backend / npu_fusion_attention)
+        # does not consume it; skip the allocation entirely on NPU so the
+        # tower never depends on the flashinfer_cudnn workspace.
+        if not _is_npu and self.mm_attention_backend == "flashinfer_cudnn":
+            device_module = torch.get_device_module()
+            if device_module.is_available():
+                ws_device = torch.device(
+                    device_module.__name__.rsplit(".", 1)[-1],
+                    device_module.current_device(),
+                )
             else:
                 ws_device = self.device
             workspace_buffer = torch.empty(

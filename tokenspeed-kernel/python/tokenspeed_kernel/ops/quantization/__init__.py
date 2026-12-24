@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Literal
 
 import torch
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import SelectedKernel, select_kernel
 from tokenspeed_kernel.signature import (
@@ -638,6 +639,14 @@ def quantize_mxfp8(
 
     """
 
+    if current_platform().is_npu:
+        # R-42: MXFP8 (FP8 data + UE8M0 vector scales) has no Ascend kernel in
+        # the deployed torch_npu; NPU keeps bf16 KV cache. MHA backend forces
+        # is_mxfp8=False on NPU; this guard keeps a stray call from falling
+        # into select_kernel (no registered mxfp8 solution).
+        raise NotImplementedError(
+            "MXFP8 quantization is not enabled on NPU (bf16 KV cache fallback, R-42)"
+        )
     traits = {}
     signature = format_signature(x=dense_tensor_format(x.dtype))
     kernel = select_kernel(
@@ -700,6 +709,14 @@ def quantize_nvfp4(
         "scale_layout": scale_layout,
         "has_scale": scale is not None,
     }
+    if current_platform().is_npu:
+        # R-41: NVFP4 is an NVIDIA-private packed format (E2M1x2 + E4M3
+        # block scales) with no Ascend kernel. NPU keeps bf16 weights; the
+        # fused NVFP4 GEMM path in GatedMLP is likewise disabled (R-39).
+        raise NotImplementedError(
+            "NVFP4 quantization is not enabled on NPU (bf16 fallback); "
+            "use bf16 weights or MXFP4 via mxfp4_linear"
+        )
     signature = format_signature(x=dense_tensor_format(x.dtype))
     kernel = select_kernel(
         "quantization",
@@ -982,6 +999,10 @@ def try_output_fp8_quant_pack(
     enable_pdl: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return fused codes and scales, or None for unsupported inputs."""
+    if current_platform().is_npu:
+        # R-25: FP8 output quant-pack has no Ascend kernel; NPU keeps the bf16 path.
+        # Callers (e.g. Qwen3.5 output projection) apply the norm/gate and project in bf16.
+        return None
     if (
         _output_fp8_quant_pack_input_error(
             x, z, weight, head_dim=head_dim, sigmoid_gate=sigmoid_gate
