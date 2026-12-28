@@ -179,9 +179,12 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   exits otherwise.
 - **No decode ACL Graph is captured.** Check that `--enforce-eager` is absent.
   It disables the decode graph on NPU.
-- **Sampling fails or `ascend_full` is unavailable.** The external `flash_ops`
-  package is not installed. Use `--sampling-backend greedy` and send
-  `temperature=0`.
+- **`ascend_full` is slower than native sampling or logs a `flash_ops`
+  unavailable warning.** The external `flash_ops` package is not included or
+  installed, so native `flash_ops` sampling is not supported here and
+  `ascend_full` uses the portable Torch fallback instead (graph-safe, slower).
+  Use `--sampling-backend greedy` and send `temperature=0` for deterministic
+  serving.
 - **No NPU in `python -m tokenspeed.cli env`.** Confirm CANN is sourced,
   `ASCEND_RT_VISIBLE_DEVICES` is set, and `torch_npu` is installed in the
   active venv.

@@ -343,6 +343,12 @@ def launch_scheduler_headless(server_args: ServerArgs) -> None:
     ranks instead; their first rank dials the same address and takes encode
     requests.
     """
+    if getattr(server_args, "device", None) == "npu":
+        from tokenspeed.runtime.utils.ascend_server_args import (
+            validate_ascend_launch_devices,
+        )
+
+        validate_ascend_launch_devices(server_args)
     configure_logger(server_args)
     _set_envs_and_config(server_args)
     scheduler_procs: list[mp.Process] = []
